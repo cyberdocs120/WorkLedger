@@ -1,0 +1,338 @@
+//! # PayrollLedger
+//!
+//! Records every wage payment and missed payment for active labour contracts.
+//!
+//! ## Wage theft detection
+//!
+//! The Go backend monitors active contracts and calls `record_missed_payment`
+//! when an expected payroll date passes without a matching `record_payment`.
+//! Missed payment records are what the DisputeRegistry and the ML fraud scorer
+//! use to calculate an employer's credibility score.
+//!
+//! ## Payment recording
+//!
+//! Payments are recorded by the backend after a Stellar USDC transaction
+//! is confirmed on-chain. The `stellar_tx_hash` links every payroll record
+//! to the actual Stellar payment transaction — anyone can independently
+//! verify the payment on Stellar Explorer.
+//!
+//! ## Underpayment
+//!
+//! If the employer pays less than the contracted amount, the backend records
+//! both `amount_paid_stroops` and the contracted amount. The delta is flagged
+//! as an underpayment and surfaced in the worker's app.
+
+#![no_std]
+
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short,
+    Address, Bytes, BytesN, Env, Symbol, Vec,
+};
+
+// ── Storage keys ─────────────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    Payment(BytesN<32>),
+    ContractPayments(BytesN<32>),
+    MissedPayment(BytesN<32>),
+    ContractMissed(BytesN<32>),
+}
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PaymentRecord {
+    pub payment_id: BytesN<32>,
+    pub contract_id: BytesN<32>,
+    /// Payment period in YYYYMM format (e.g. 202603 = March 2026).
+    pub period: u32,
+    /// Amount actually paid in USDC stroops.
+    pub amount_paid_stroops: i128,
+    /// Amount contracted in USDC stroops (from ContractRegistry).
+    pub amount_contracted_stroops: i128,
+    /// Stellar transaction hash of the actual USDC payment.
+    pub stellar_tx_hash: Bytes,
+    /// Ledger timestamp when this record was written.
+    pub recorded_at: u64,
+    /// True if amount_paid < amount_contracted.
+    pub is_underpayment: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MissedPaymentRecord {
+    pub missed_id: BytesN<32>,
+    pub contract_id: BytesN<32>,
+    /// Payment period that was missed.
+    pub period: u32,
+    /// Amount that was due.
+    pub amount_due_stroops: i128,
+    pub recorded_at: u64,
+    /// True once the payment is eventually made (late payment).
+    pub subsequently_paid: bool,
+}
+
+// ── Events ────────────────────────────────────────────────────────────────────
+
+const EVT_PAID: Symbol = symbol_short!("PAID");
+const EVT_MISSED: Symbol = symbol_short!("MISSED");
+
+// ── Contract ──────────────────────────────────────────────────────────────────
+
+#[contract]
+pub struct PayrollLedger;
+
+#[contractimpl]
+impl PayrollLedger {
+    pub fn init(env: Env, admin: Address) {
+        if env.storage().persistent().has(&DataKey::Admin) {
+            panic!("already initialised");
+        }
+        env.storage().persistent().set(&DataKey::Admin, &admin);
+    }
+
+    /// Record a wage payment. Only admin (backend) may call this.
+    pub fn record_payment(
+        env: Env,
+        payment_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        period: u32,
+        amount_paid_stroops: i128,
+        amount_contracted_stroops: i128,
+        stellar_tx_hash: Bytes,
+    ) -> PaymentRecord {
+        Self::require_admin(&env);
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Payment(payment_id.clone()))
+        {
+            panic!("payment_id already exists");
+        }
+
+        if amount_paid_stroops <= 0 {
+            panic!("payment amount must be positive");
+        }
+
+        let record = PaymentRecord {
+            payment_id: payment_id.clone(),
+            contract_id: contract_id.clone(),
+            period,
+            amount_paid_stroops,
+            amount_contracted_stroops,
+            stellar_tx_hash,
+            recorded_at: env.ledger().timestamp(),
+            is_underpayment: amount_paid_stroops < amount_contracted_stroops,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &record);
+
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractPayments(contract_id.clone()))
+            .unwrap_or(Vec::new(&env));
+        list.push_back(payment_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContractPayments(contract_id), &list);
+
+        env.events().publish((EVT_PAID, payment_id), record.clone());
+        record
+    }
+
+    /// Record a missed payment period. Called by the Go backend when a
+    /// payroll date passes without a matching payment on-chain.
+    pub fn record_missed_payment(
+        env: Env,
+        missed_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        period: u32,
+        amount_due_stroops: i128,
+    ) -> MissedPaymentRecord {
+        Self::require_admin(&env);
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::MissedPayment(missed_id.clone()))
+        {
+            panic!("missed_id already exists");
+        }
+
+        let record = MissedPaymentRecord {
+            missed_id: missed_id.clone(),
+            contract_id: contract_id.clone(),
+            period,
+            amount_due_stroops,
+            recorded_at: env.ledger().timestamp(),
+            subsequently_paid: false,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::MissedPayment(missed_id.clone()), &record);
+
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractMissed(contract_id.clone()))
+            .unwrap_or(Vec::new(&env));
+        list.push_back(missed_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContractMissed(contract_id), &list);
+
+        env.events()
+            .publish((EVT_MISSED, missed_id), record.clone());
+        record
+    }
+
+    /// Mark a previously missed payment as subsequently paid (late payment).
+    pub fn mark_subsequently_paid(env: Env, missed_id: BytesN<32>) {
+        Self::require_admin(&env);
+        let mut record: MissedPaymentRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MissedPayment(missed_id.clone()))
+            .expect("missed payment not found");
+        record.subsequently_paid = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::MissedPayment(missed_id), &record);
+    }
+
+    // ── Queries ───────────────────────────────────────────────────────────────
+
+    pub fn get_payment(env: Env, payment_id: BytesN<32>) -> PaymentRecord {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Payment(payment_id))
+            .expect("payment not found")
+    }
+
+    pub fn get_contract_payments(env: Env, contract_id: BytesN<32>) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ContractPayments(contract_id))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    pub fn get_missed_payment(env: Env, missed_id: BytesN<32>) -> MissedPaymentRecord {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MissedPayment(missed_id))
+            .expect("missed payment not found")
+    }
+
+    pub fn get_contract_missed_payments(env: Env, contract_id: BytesN<32>) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ContractMissed(contract_id))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    // ── Internal ──────────────────────────────────────────────────────────────
+
+    fn require_admin(env: &Env) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("not initialised");
+        admin.require_auth();
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env};
+
+    fn id(env: &Env, seed: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[seed; 32])
+    }
+
+    fn tx(env: &Env) -> Bytes {
+        Bytes::from_slice(env, b"abc123txhash")
+    }
+
+    #[test]
+    fn test_record_payment() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, PayrollLedger);
+        let client = PayrollLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let record = client.record_payment(
+            &id(&env, 1),
+            &id(&env, 2),
+            &202603u32,
+            &5_000_000_000i128,
+            &5_000_000_000i128,
+            &tx(&env),
+        );
+
+        assert!(!record.is_underpayment);
+        assert_eq!(record.period, 202603);
+    }
+
+    #[test]
+    fn test_underpayment_flagged() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, PayrollLedger);
+        let client = PayrollLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let record = client.record_payment(
+            &id(&env, 10),
+            &id(&env, 11),
+            &202604u32,
+            &3_000_000_000i128, // paid 300 USDC
+            &5_000_000_000i128, // owed 500 USDC
+            &tx(&env),
+        );
+
+        assert!(record.is_underpayment);
+    }
+
+    #[test]
+    fn test_missed_payment_and_subsequent_pay() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid = env.register_contract(None, PayrollLedger);
+        let client = PayrollLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        client.record_missed_payment(
+            &id(&env, 20),
+            &id(&env, 21),
+            &202605u32,
+            &5_000_000_000i128,
+        );
+
+        let missed = client.get_missed_payment(&id(&env, 20));
+        assert!(!missed.subsequently_paid);
+
+        client.mark_subsequently_paid(&id(&env, 20));
+        let updated = client.get_missed_payment(&id(&env, 20));
+        assert!(updated.subsequently_paid);
+    }
+}
