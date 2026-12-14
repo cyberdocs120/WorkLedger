@@ -1,0 +1,201 @@
+package handlers
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
+	"github.com/cyberdocs120/workledger/api/internal/models"
+	"github.com/cyberdocs120/workledger/api/internal/stellar"
+	"github.com/cyberdocs120/workledger/api/internal/ipfs"
+	"github.com/cyberdocs120/workledger/api/internal/fraud"
+	"github.com/cyberdocs120/workledger/api/internal/db"
+)
+
+// ContractHandler handles all labour contract endpoints.
+type ContractHandler struct {
+	log     *zap.Logger
+	stellar stellar.Client
+	ipfs    ipfs.Client
+	fraud   fraud.Scorer
+	repo    db.ContractRepository
+}
+
+func NewContractHandler(
+	log *zap.Logger,
+	stellar stellar.Client,
+	ipfs ipfs.Client,
+	fraud fraud.Scorer,
+	repo db.ContractRepository,
+) *ContractHandler {
+	return &ContractHandler{log: log, stellar: stellar, ipfs: ipfs, fraud: fraud, repo: repo}
+}
+
+// POST /api/v1/contracts
+// Employer submits a new labour contract.
+// The contract PDF must already be uploaded to IPFS (use POST /api/v1/ipfs/upload first).
+func (h *ContractHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var req models.CreateContractRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	// Convert USDC to stroops for on-chain storage
+	salaryStroops := int64(req.MonthlySalaryUSDC * 10_000_000)
+
+	// Run ML fraud scoring before committing on-chain.
+	// A high fraud score does NOT block the contract — it flags it for review.
+	scoreResult, err := h.fraud.ScoreContract(r.Context(), fraud.ContractScoreInput{
+		EmployerAddress:    req.EmployerAddress,
+		JobCategory:        string(req.JobCategory),
+		DestinationCountry: req.DestinationCountry,
+		MonthlySalaryUSDC:  req.MonthlySalaryUSDC,
+		DurationMonths:     req.DurationMonths,
+	})
+	if err != nil {
+		h.log.Warn("fraud scoring failed, proceeding without score", zap.Error(err))
+	}
+
+	// Commit contract to Soroban ContractRegistry
+	txHash, contractID, err := h.stellar.CommitContract(r.Context(), stellar.CommitContractParams{
+		EmployerAddress:      req.EmployerAddress,
+		WorkerIDHash:         req.WorkerIDHash,
+		TermsCID:             req.TermsCID,
+		TermsHash:            req.TermsHash,
+		JobCategory:          string(req.JobCategory),
+		DestinationCountry:   req.DestinationCountry,
+		MonthlySalaryStroops: salaryStroops,
+		DurationMonths:       req.DurationMonths,
+	})
+	if err != nil {
+		h.log.Error("failed to commit contract on-chain", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to commit contract on-chain")
+		return
+	}
+
+	// Persist off-chain mirror
+	contract := models.LabourContract{
+		ContractID:           contractID,
+		EmployerAddress:      req.EmployerAddress,
+		WorkerIDHash:         req.WorkerIDHash,
+		TermsCID:             req.TermsCID,
+		TermsHash:            req.TermsHash,
+		JobCategory:          req.JobCategory,
+		DestinationCountry:   req.DestinationCountry,
+		MonthlySalaryStroops: salaryStroops,
+		DurationMonths:       req.DurationMonths,
+		Status:               models.StatusPendingWorkerAck,
+		StellarTxHash:        txHash,
+	}
+
+	if scoreResult != nil {
+		contract.FraudScore = &scoreResult.Score
+		contract.FraudFlags = scoreResult.Flags
+	}
+
+	if err := h.repo.Save(r.Context(), &contract); err != nil {
+		h.log.Error("failed to save contract to db", zap.Error(err))
+		// Contract is on-chain already — log and continue; the event streamer will sync later
+	}
+
+	h.log.Info("contract committed",
+		zap.String("contractId", contractID),
+		zap.String("employer", req.EmployerAddress),
+		zap.String("txHash", txHash),
+	)
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"contractId":    contractID,
+		"stellarTxHash": txHash,
+		"status":        models.StatusPendingWorkerAck,
+		"fraudScore":    scoreResult,
+	})
+}
+
+// GET /api/v1/contracts/{contractId}
+// Returns the full contract detail (employer and regulator view).
+func (h *ContractHandler) Get(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "contractId")
+
+	contract, err := h.repo.FindByID(r.Context(), contractID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "contract not found")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, contract)
+}
+
+// GET /api/v1/contracts/{contractId}/verify
+// Worker-facing endpoint. Verifies the on-chain commitment matches the IPFS document.
+// Called when a worker scans the QR code on their paper contract.
+func (h *ContractHandler) Verify(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "contractId")
+
+	contract, err := h.repo.FindByID(r.Context(), contractID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "contract not found")
+		return
+	}
+
+	// Verify IPFS document hash matches the on-chain terms_hash
+	isIntact, err := h.ipfs.VerifyDocumentHash(r.Context(), contract.TermsCID, contract.TermsHash)
+	if err != nil {
+		h.log.Warn("IPFS verification failed", zap.Error(err), zap.String("cid", contract.TermsCID))
+		isIntact = false
+	}
+
+	resp := models.ContractVerifyResponse{
+		ContractID:         contractID,
+		Status:             contract.Status,
+		IsIntact:           isIntact,
+		JobCategory:        contract.JobCategory,
+		DestinationCountry: contract.DestinationCountry,
+		MonthlySalaryUSDC:  float64(contract.MonthlySalaryStroops) / 10_000_000,
+		DurationMonths:     contract.DurationMonths,
+		CommittedAt:        contract.CommittedAt,
+		AcknowledgedAt:     contract.AcknowledgedAt,
+		TermsURL:           fmt.Sprintf("https://ipfs.io/ipfs/%s", contract.TermsCID),
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// POST /api/v1/contracts/{contractId}/acknowledge
+// Called by the backend after the worker confirms the QR scan and PIN signature.
+func (h *ContractHandler) Acknowledge(w http.ResponseWriter, r *http.Request) {
+	contractID := chi.URLParam(r, "contractId")
+
+	txHash, err := h.stellar.WorkerAcknowledge(r.Context(), contractID)
+	if err != nil {
+		h.log.Error("failed to acknowledge contract on-chain", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to acknowledge contract")
+		return
+	}
+
+	if err := h.repo.UpdateStatus(r.Context(), contractID, string(models.StatusActive)); err != nil {
+		h.log.Error("failed to update contract status in db", zap.Error(err))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"contractId":    contractID,
+		"status":        string(models.StatusActive),
+		"stellarTxHash": txHash,
+	})
+}
+
+// GET /api/v1/employers/{address}/contracts
+// Returns all contracts for an employer (paginated).
+func (h *ContractHandler) ListByEmployer(w http.ResponseWriter, r *http.Request) {
+	address := chi.URLParam(r, "address")
+	contracts, err := h.repo.FindByEmployer(r.Context(), address)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to fetch contracts")
+		return
+	}
+	writeJSON(w, http.StatusOK, contracts)
+}
