@@ -1,0 +1,52 @@
+# Rust / Soroban
+target/
+Cargo.lock
+*.wasm
+*.optimized.wasm
+
+# Go
+bin/
+*.exe
+*.out
+vendor/
+go.sum
+
+# Node / Next.js / React Native
+node_modules/
+.next/
+out/
+dist/
+.expo/
+*.env.local
+*.env.development.local
+*.env.production.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+.pytest_cache/
+mlruns/
+
+# Database / secrets
+*.secret
+*.pem
+*.p12
+deployer_keypair.json
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/settings.json
+*.iml
+
+# Docker
+.docker/
