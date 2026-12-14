@@ -1,0 +1,42 @@
+{
+  "scan": {
+    "hint": "وجّه الكاميرا نحو رمز QR الموجود في عقدك",
+    "cameraPermission": "نحتاج إذن الكاميرا لمسح رمز QR في عقدك",
+    "grantPermission": "السماح باستخدام الكاميرا",
+    "verifying": "جارٍ التحقق من عقدك على البلوكتشين…",
+    "errorTitle": "تعذّر التحقق من العقد",
+    "errorBody": "تحقق من اتصالك بالإنترنت وحاول مجدداً",
+    "scanAnother": "مسح عقد آخر"
+  },
+  "contract": {
+    "intact": "✓ العقد موثّق — لم يُعدَّل",
+    "tampered": "⚠ تحذير — ربما تم تعديل العقد",
+    "jobCategory": "نوع العمل",
+    "destination": "بلد الوجهة",
+    "salary": "الراتب الشهري",
+    "duration": "مدة العقد",
+    "status": "الحالة",
+    "committedAt": "تاريخ التسجيل",
+    "acknowledgedAt": "تاريخ التأكيد",
+    "viewFullTerms": "عرض العقد كاملاً (PDF)",
+    "acknowledge": "تأكيد أن هذا عقدي",
+    "raiseDispute": "الإبلاغ عن مشكلة",
+    "month": "شهر",
+    "months": "شهراً"
+  },
+  "pin": {
+    "title": "أدخل رمز PIN",
+    "subtitle": "رمز PIN المكوّن من 6 أرقام يثبت هويتك. لا يُخزَّن على هذا الجهاز.",
+    "confirm": "تأكيد",
+    "invalidTitle": "رمز PIN غير صحيح",
+    "invalidBody": "أدخل رمز PIN المكوّن من 6 أرقام",
+    "noWorkerIdError": "لم يُعثر على هوية العامل. الرجاء التسجيل مجدداً.",
+    "errorTitle": "فشل التأكيد",
+    "errorBody": "تحقق من رمز PIN وحاول مجدداً"
+  },
+  "common": {
+    "cancel": "إلغاء",
+    "back": "رجوع",
+    "loading": "جارٍ التحميل…"
+  }
+}

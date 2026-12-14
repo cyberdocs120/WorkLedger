@@ -1,0 +1,87 @@
+{
+  "scan": {
+    "hint": "Point your camera at the QR code on your contract",
+    "cameraPermission": "Camera permission is needed to scan your contract QR code",
+    "grantPermission": "Grant Camera Access",
+    "verifying": "Verifying your contract on the blockchain…",
+    "errorTitle": "Could not verify contract",
+    "errorBody": "Please check your internet connection and try again",
+    "scanAnother": "Scan another contract"
+  },
+  "contract": {
+    "intact": "✓ CONTRACT VERIFIED — UNCHANGED",
+    "tampered": "⚠ WARNING — CONTRACT MAY HAVE BEEN ALTERED",
+    "jobCategory": "Job Category",
+    "destination": "Destination Country",
+    "salary": "Monthly Salary",
+    "duration": "Duration",
+    "status": "Status",
+    "committedAt": "Committed",
+    "acknowledgedAt": "Acknowledged",
+    "viewFullTerms": "View Full Contract (PDF)",
+    "acknowledge": "Confirm This Is My Contract",
+    "raiseDispute": "Report a Problem",
+    "month": "month",
+    "months": "months"
+  },
+  "status": {
+    "PendingWorkerAck": "Awaiting Your Confirmation",
+    "Active": "Active",
+    "Completed": "Completed",
+    "Terminated": "Terminated",
+    "Disputed": "Under Dispute",
+    "Cancelled": "Cancelled"
+  },
+  "jobCategory": {
+    "DomesticWork": "Domestic Work",
+    "Construction": "Construction",
+    "Agriculture": "Agriculture",
+    "Healthcare": "Healthcare",
+    "Manufacturing": "Manufacturing",
+    "Hospitality": "Hospitality",
+    "Transport": "Transport",
+    "Other": "Other"
+  },
+  "pin": {
+    "title": "Enter Your PIN",
+    "subtitle": "Your 6-digit PIN proves this is you. It is never stored on this device.",
+    "confirm": "Confirm",
+    "invalidTitle": "Invalid PIN",
+    "invalidBody": "Please enter your 6-digit PIN",
+    "noWorkerIdError": "Worker ID not found. Please re-register.",
+    "errorTitle": "Confirmation failed",
+    "errorBody": "Please check your PIN and try again"
+  },
+  "dispute": {
+    "title": "Report a Problem",
+    "subtitle": "Your report will be recorded on the blockchain. The evidence you upload cannot be changed after submission.",
+    "claimType": "What is the problem?",
+    "amountOwed": "How much are you owed? (USDC)",
+    "evidence": "Attach Evidence (photos, documents)",
+    "uploadEvidence": "Tap to select files",
+    "filesSelected": "file(s) selected and uploaded",
+    "uploadedCID": "IPFS reference",
+    "uploadError": "Upload failed",
+    "uploadEvidenceFirst": "Please attach evidence before submitting",
+    "selectClaimType": "Please select a claim type",
+    "submit": "Submit Dispute",
+    "successTitle": "Dispute submitted",
+    "successBody": "Your dispute has been recorded on the blockchain",
+    "errorTitle": "Submission failed",
+    "errorBody": "Please try again"
+  },
+  "claimType": {
+    "WageTheft": "My wages were not paid or were short",
+    "ContractSubstitution": "The job is different from what I agreed",
+    "EarlyTerminationWithoutPay": "My contract was ended and I was not paid",
+    "HarassmentOrAbuse": "I experienced harassment or abuse",
+    "PassportConfiscation": "My passport was taken from me",
+    "IllegalDeductions": "Money was deducted from my pay without agreement",
+    "Other": "Other problem"
+  },
+  "common": {
+    "cancel": "Cancel",
+    "back": "Back",
+    "loading": "Loading…"
+  }
+}
