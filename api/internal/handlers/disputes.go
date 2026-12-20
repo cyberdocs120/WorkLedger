@@ -2,14 +2,16 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
+	"github.com/cyberdocs120/workledger/api/internal/auth"
+	"github.com/cyberdocs120/workledger/api/internal/db"
 	"github.com/cyberdocs120/workledger/api/internal/models"
 	"github.com/cyberdocs120/workledger/api/internal/stellar"
-	"github.com/cyberdocs120/workledger/api/internal/db"
 )
 
 // DisputeHandler handles dispute lifecycle endpoints.
@@ -17,10 +19,20 @@ type DisputeHandler struct {
 	log     *zap.Logger
 	stellar stellar.Client
 	repo    db.DisputeRepository
+	devices db.WorkerDeviceRepository
 }
 
-func NewDisputeHandler(log *zap.Logger, stellar stellar.Client, repo db.DisputeRepository) *DisputeHandler {
-	return &DisputeHandler{log: log, stellar: stellar, repo: repo}
+func NewDisputeHandler(
+	log *zap.Logger,
+	stellar stellar.Client,
+	repo db.DisputeRepository,
+	devices ...db.WorkerDeviceRepository,
+) *DisputeHandler {
+	var devRepo db.WorkerDeviceRepository
+	if len(devices) > 0 {
+		devRepo = devices[0]
+	}
+	return &DisputeHandler{log: log, stellar: stellar, repo: repo, devices: devRepo}
 }
 
 // POST /api/v1/disputes
@@ -32,14 +44,24 @@ func (h *DisputeHandler) Raise(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
-	// Validate worker PIN signature against worker_id_hash + contract_id
-	// In production: Ed25519.Verify(payload, sig, derivedPublicKey)
-	// derivedPublicKey = Ed25519PublicKey(SHA-256(worker_id_hash + pin))
-	// Stubbed here — real implementation in internal/auth/worker_signer.go
-	if req.WorkerPINSignature == "" {
-		writeError(w, http.StatusUnauthorized, "missing worker signature")
+	if errMsg := validateRaiseDisputeRequest(&req); errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
 		return
+	}
+
+	// Verify worker PIN-derived Ed25519 signature against registered device key
+	if h.devices != nil {
+		pubKey, err := h.devices.FindPublicKey(r.Context(), req.WorkerIDHash)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "worker device not registered")
+			return
+		}
+		payload := fmt.Sprintf("%s:%s:%s", req.ContractID, req.WorkerIDHash, req.EvidenceHash)
+		ok, err := auth.VerifyWorkerSignature(pubKey, payload, req.WorkerPINSignature)
+		if err != nil || !ok {
+			writeError(w, http.StatusUnauthorized, "invalid worker signature")
+			return
+		}
 	}
 
 	amountStroops := int64(req.AmountClaimedUSDC * 10_000_000)
@@ -123,6 +145,10 @@ func (h *DisputeHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if !isValidDisputeStatus(body.Status) {
+		writeError(w, http.StatusBadRequest, "invalid dispute status")
+		return
+	}
 
 	txHash, err := h.stellar.UpdateDisputeStatus(r.Context(), disputeID, string(body.Status), body.ResolutionCID)
 	if err != nil {
@@ -140,4 +166,50 @@ func (h *DisputeHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		"status":        string(body.Status),
 		"stellarTxHash": txHash,
 	})
+}
+
+func validateRaiseDisputeRequest(req *models.RaiseDisputeRequest) string {
+	if req.ContractID == "" {
+		return "contractId is required"
+	}
+	if !isValidSHA256Hex(req.WorkerIDHash) {
+		return "workerIdHash must be a 64-char hex SHA-256 hash"
+	}
+	if !isValidClaimType(req.ClaimType) {
+		return "invalid claimType"
+	}
+	if req.AmountClaimedUSDC < 0 {
+		return "amountClaimedUsdc must be non-negative"
+	}
+	if req.EvidenceCID == "" {
+		return "evidenceCid is required"
+	}
+	if !isValidSHA256Hex(req.EvidenceHash) {
+		return "evidenceHash must be a 64-char hex SHA-256 hash"
+	}
+	if req.WorkerPINSignature == "" {
+		return "workerPinSignature is required"
+	}
+	return ""
+}
+
+func isValidClaimType(c models.ClaimType) bool {
+	switch c {
+	case models.ClaimWageTheft, models.ClaimContractSubstitution,
+		models.ClaimEarlyTerminationWithoutPay, models.ClaimHarassmentOrAbuse,
+		models.ClaimPassportConfiscation, models.ClaimIllegalDeductions, models.ClaimOther:
+		return true
+	}
+	return false
+}
+
+func isValidDisputeStatus(s models.DisputeStatus) bool {
+	switch s {
+	case models.DisputeOpen, models.DisputeUnderReview,
+		models.DisputeResolvedWorkerFavour, models.DisputeResolvedEmployerFavour,
+		models.DisputeResolvedSettled, models.DisputeEscalatedToRegulator,
+		models.DisputeWithdrawn:
+		return true
+	}
+	return false
 }

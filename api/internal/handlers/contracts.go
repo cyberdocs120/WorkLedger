@@ -43,6 +43,10 @@ func (h *ContractHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if errMsg := validateCreateContractRequest(&req); errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
 
 	// Convert USDC to stroops for on-chain storage
 	salaryStroops := int64(req.MonthlySalaryUSDC * 10_000_000)
@@ -143,10 +147,14 @@ func (h *ContractHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify IPFS document hash matches the on-chain terms_hash
-	isIntact, err := h.ipfs.VerifyDocumentHash(r.Context(), contract.TermsCID, contract.TermsHash)
-	if err != nil {
-		h.log.Warn("IPFS verification failed", zap.Error(err), zap.String("cid", contract.TermsCID))
-		isIntact = false
+	var isIntact bool
+	if h.ipfs != nil {
+		var verifyErr error
+		isIntact, verifyErr = h.ipfs.VerifyDocumentHash(r.Context(), contract.TermsCID, contract.TermsHash)
+		if verifyErr != nil {
+			h.log.Warn("IPFS verification failed", zap.Error(verifyErr), zap.String("cid", contract.TermsCID))
+			isIntact = false
+		}
 	}
 
 	resp := models.ContractVerifyResponse{
@@ -197,5 +205,46 @@ func (h *ContractHandler) ListByEmployer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to fetch contracts")
 		return
 	}
+	if contracts == nil {
+		contracts = []*models.LabourContract{}
+	}
 	writeJSON(w, http.StatusOK, contracts)
+}
+
+func validateCreateContractRequest(req *models.CreateContractRequest) string {
+	if req.EmployerAddress == "" {
+		return "employerAddress is required"
+	}
+	if !isValidSHA256Hex(req.WorkerIDHash) {
+		return "workerIdHash must be a 64-char hex SHA-256 hash"
+	}
+	if req.TermsCID == "" {
+		return "termsCid is required"
+	}
+	if !isValidSHA256Hex(req.TermsHash) {
+		return "termsHash must be a 64-char hex SHA-256 hash"
+	}
+	if !isValidJobCategory(req.JobCategory) {
+		return "invalid jobCategory"
+	}
+	if len(req.DestinationCountry) != 2 {
+		return "destinationCountry must be a 2-letter ISO code"
+	}
+	if req.MonthlySalaryUSDC <= 0 {
+		return "monthlySalaryUsdc must be greater than 0"
+	}
+	if req.DurationMonths < 1 || req.DurationMonths > 60 {
+		return "durationMonths must be between 1 and 60"
+	}
+	return ""
+}
+
+func isValidJobCategory(c models.JobCategory) bool {
+	switch c {
+	case models.JobDomesticWork, models.JobConstruction, models.JobAgriculture,
+		models.JobHealthcare, models.JobManufacturing, models.JobHospitality,
+		models.JobTransport, models.JobOther:
+		return true
+	}
+	return false
 }
