@@ -10,7 +10,6 @@ bin/
 *.exe
 *.out
 vendor/
-go.sum
 
 # Node / Next.js / React Native
 node_modules/
