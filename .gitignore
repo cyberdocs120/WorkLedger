@@ -1,6 +1,7 @@
 # Rust / Soroban
 target/
 Cargo.lock
+test_snapshots/
 *.wasm
 *.optimized.wasm
 
