@@ -11,6 +11,10 @@ class ContractScoreInput(BaseModel):
     destination_country: str = Field(..., min_length=2, max_length=2, description="ISO 3166-1 alpha-2")
     monthly_salary_usdc: float = Field(..., gt=0, description="Monthly salary in USDC")
     duration_months: int = Field(..., ge=1, le=60, description="Contract duration in months")
+    employer_dispute_rate: float = Field(0.0, ge=0.0, le=1.0, description="Historical dispute rate")
+    employer_missed_pay_rate: float = Field(0.0, ge=0.0, le=1.0, description="Historical missed payment rate")
+    employer_underpayment_rate: float = Field(0.0, ge=0.0, le=1.0, description="Historical underpayment rate")
+    employer_total_contracts: int = Field(0, ge=0, description="Total prior contracts for employer")
 
 
 class ContractScoreResult(BaseModel):

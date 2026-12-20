@@ -91,28 +91,33 @@ def score_contract(
     """
     flags: list[str] = []
     score_components: list[float] = []
+    country = destination_country.upper()
 
     # 1. Wage anomaly
-    ref_key = (job_category, destination_country)
-    ref = WAGE_REFERENCE.get(ref_key)
-    if ref is not None:
-        ref_min, ref_median, ref_max = ref
-        if monthly_salary_usdc < ref_min:
-            flags.append(
-                f"Salary ${monthly_salary_usdc:.0f}/mo is below the reference "
-                f"minimum of ${ref_min:.0f}/mo for {job_category} in {destination_country}"
-            )
-            # Score contribution proportional to how far below minimum
-            below_pct = (ref_min - monthly_salary_usdc) / ref_min
-            score_components.append(min(0.5 + below_pct * 0.5, 1.0))
-        else:
-            # Percentile within reference range
-            pct = (monthly_salary_usdc - ref_min) / max(ref_max - ref_min, 1)
-            score_components.append(max(0.0, 0.1 - pct * 0.1))
+    if monthly_salary_usdc <= 0:
+        flags.append("Zero or negative monthly salary specified")
+        score_components.append(0.85)
     else:
-        # No reference data — mild penalty
-        score_components.append(0.1)
-        flags.append(f"No wage reference data for {job_category} in {destination_country}")
+        ref_key = (job_category, country)
+        ref = WAGE_REFERENCE.get(ref_key)
+        if ref is not None:
+            ref_min, ref_median, ref_max = ref
+            if monthly_salary_usdc < ref_min:
+                flags.append(
+                    f"Salary ${monthly_salary_usdc:.0f}/mo is below the reference "
+                    f"minimum of ${ref_min:.0f}/mo for {job_category} in {country}"
+                )
+                # Score contribution proportional to how far below minimum
+                below_pct = (ref_min - monthly_salary_usdc) / ref_min
+                score_components.append(min(0.5 + below_pct * 0.5, 1.0))
+            else:
+                # Percentile within reference range
+                pct = (monthly_salary_usdc - ref_min) / max(ref_max - ref_min, 1)
+                score_components.append(max(0.0, 0.1 - pct * 0.1))
+        else:
+            # No reference data — mild penalty
+            score_components.append(0.1)
+            flags.append(f"No wage reference data for {job_category} in {country}")
 
     # 2. Employer history
     if employer_total_contracts > 0:
@@ -142,13 +147,54 @@ def score_contract(
         flags.append(f"Duration of {duration_months} months is unusually long")
         score_components.append(0.2)
 
-    if destination_country in HIGH_RISK_DESTINATIONS:
-        flags.append(f"{destination_country} is flagged as high-risk by ILO trafficking index")
+    if country in HIGH_RISK_DESTINATIONS:
+        flags.append(f"{country} is flagged as high-risk by ILO trafficking index")
         score_components.append(0.4)
 
-    # Aggregate: weighted average, capped at 1.0
+    # Aggregate with noisy-OR: 1 - prod(1 - r_i) so high-risk signals are not
+    # diluted by unrelated low-risk signals.
     if not score_components:
         return 0.05, flags
 
-    final_score = min(float(np.mean(score_components)), 1.0)
+    clamped = [max(0.0, min(float(c), 1.0)) for c in score_components]
+    survival = float(np.prod([1.0 - c for c in clamped]))
+    final_score = min(max(1.0 - survival, 0.0), 1.0)
     return round(final_score, 4), flags
+
+
+def score_employer_credibility(
+    *,
+    total_contracts: int = 0,
+    dispute_rate: float = 0.0,
+    missed_pay_rate: float = 0.0,
+    underpayment_rate: float = 0.0,
+) -> tuple[float, list[str]]:
+    """
+    Compute an employer credibility score in [0.0, 1.0] (1.0 = most trustworthy).
+    """
+    if total_contracts <= 0:
+        return 0.75, ["No history — new employer"]
+
+    flags: list[str] = []
+    penalty = 0.0
+
+    if dispute_rate > 0.0:
+        penalty += min(dispute_rate * 0.6, 0.5)
+        if dispute_rate > 0.3:
+            flags.append(f"High dispute rate ({dispute_rate:.0%} across {total_contracts} contracts)")
+
+    if missed_pay_rate > 0.0:
+        penalty += min(missed_pay_rate * 0.7, 0.5)
+        if missed_pay_rate > 0.2:
+            flags.append(f"Frequent missed payments ({missed_pay_rate:.0%})")
+
+    if underpayment_rate > 0.0:
+        penalty += min(underpayment_rate * 0.5, 0.4)
+        if underpayment_rate > 0.25:
+            flags.append(f"Frequent underpayments ({underpayment_rate:.0%})")
+
+    if not flags and total_contracts >= 5:
+        flags.append(f"Clean track record across {total_contracts} contracts")
+
+    credibility = max(0.0, min(1.0 - penalty, 1.0))
+    return round(credibility, 4), flags

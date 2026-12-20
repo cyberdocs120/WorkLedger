@@ -1,6 +1,6 @@
 """FastAPI router for scoring endpoints."""
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Query
 from ..schemas.contract import (
     ContractScoreInput,
     ContractScoreResult,
@@ -8,7 +8,12 @@ from ..schemas.contract import (
     WageAnomalyInput,
     WageAnomalyResult,
 )
-from ..models.contract_scorer import score_contract, WAGE_REFERENCE, MODEL_VERSION
+from ..models.contract_scorer import (
+    score_contract,
+    score_employer_credibility,
+    WAGE_REFERENCE,
+    MODEL_VERSION,
+)
 
 router = APIRouter(prefix="/score", tags=["scoring"])
 
@@ -27,8 +32,10 @@ async def score_contract_endpoint(body: ContractScoreInput) -> ContractScoreResu
         destination_country=body.destination_country,
         monthly_salary_usdc=body.monthly_salary_usdc,
         duration_months=body.duration_months,
-        # Employer history is passed from the Go API after querying its DB.
-        # For new employers these default to 0.
+        employer_dispute_rate=body.employer_dispute_rate,
+        employer_missed_pay_rate=body.employer_missed_pay_rate,
+        employer_underpayment_rate=body.employer_underpayment_rate,
+        employer_total_contracts=body.employer_total_contracts,
     )
     return ContractScoreResult(
         score=risk_score,
@@ -40,22 +47,30 @@ async def score_contract_endpoint(body: ContractScoreInput) -> ContractScoreResu
 @router.get("/employer/{employer_address}", response_model=EmployerScoreResult)
 async def score_employer(
     employer_address: str = Path(..., description="Stellar address of the employer"),
+    total_contracts: int = Query(0, ge=0),
+    dispute_rate: float = Query(0.0, ge=0.0, le=1.0),
+    missed_pay_rate: float = Query(0.0, ge=0.0, le=1.0),
+    underpayment_rate: float = Query(0.0, ge=0.0, le=1.0),
 ) -> EmployerScoreResult:
     """
     Return the credibility score for an employer based on their on-chain history.
 
-    In production: the Go API passes aggregated stats (dispute_rate,
-    missed_pay_rate, etc.) as query params. Here we stub with defaults.
-    Real implementation queries the Go backend's DB aggregation endpoint.
+    The Go API passes aggregated stats (dispute_rate, missed_pay_rate, etc.)
+    as query params after querying PostgreSQL.
     """
-    # TODO: accept aggregated stats as query params from Go backend
+    credibility_score, flags = score_employer_credibility(
+        total_contracts=total_contracts,
+        dispute_rate=dispute_rate,
+        missed_pay_rate=missed_pay_rate,
+        underpayment_rate=underpayment_rate,
+    )
     return EmployerScoreResult(
-        credibility_score=0.75,
-        total_contracts=0,
-        dispute_rate=0.0,
-        missed_pay_rate=0.0,
-        underpayment_rate=0.0,
-        flags=["No history — new employer"],
+        credibility_score=credibility_score,
+        total_contracts=total_contracts,
+        dispute_rate=dispute_rate,
+        missed_pay_rate=missed_pay_rate,
+        underpayment_rate=underpayment_rate,
+        flags=flags,
         model_version=MODEL_VERSION,
     )
 
