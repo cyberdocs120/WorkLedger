@@ -251,3 +251,102 @@ func (r *PostgresDisputeRepo) UpdateStatus(ctx context.Context, disputeID, statu
 	`, status, now, disputeID)
 	return err
 }
+
+// ── Worker Device Repo ────────────────────────────────────────────────────────
+
+type PostgresWorkerDeviceRepo struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresWorkerDeviceRepo(pool *pgxpool.Pool) *PostgresWorkerDeviceRepo {
+	return &PostgresWorkerDeviceRepo{pool: pool}
+}
+
+func (r *PostgresWorkerDeviceRepo) Register(ctx context.Context, workerIDHash, publicKeyBase64 string) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO worker_devices (worker_id_hash, public_key_base64, registered_at, last_seen_at)
+		VALUES ($1, $2, NOW(), NOW())
+		ON CONFLICT (worker_id_hash) DO UPDATE
+		SET public_key_base64 = EXCLUDED.public_key_base64, last_seen_at = NOW()
+	`, workerIDHash, publicKeyBase64)
+	return err
+}
+
+func (r *PostgresWorkerDeviceRepo) FindPublicKey(ctx context.Context, workerIDHash string) (string, error) {
+	var pubKey string
+	err := r.pool.QueryRow(ctx, `
+		SELECT public_key_base64 FROM worker_devices WHERE worker_id_hash = $1
+	`, workerIDHash).Scan(&pubKey)
+	if err != nil {
+		return "", fmt.Errorf("worker device not found: %w", err)
+	}
+	return pubKey, nil
+}
+
+func (r *PostgresWorkerDeviceRepo) TouchLastSeen(ctx context.Context, workerIDHash string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE worker_devices SET last_seen_at = NOW() WHERE worker_id_hash = $1
+	`, workerIDHash)
+	return err
+}
+
+// ── Payroll Repo ──────────────────────────────────────────────────────────────
+
+type PostgresPayrollRepo struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresPayrollRepo(pool *pgxpool.Pool) *PostgresPayrollRepo {
+	return &PostgresPayrollRepo{pool: pool}
+}
+
+func (r *PostgresPayrollRepo) SavePayment(ctx context.Context, contractID string, period int, amountStroops int64, txHash string) error {
+	paymentID := fmt.Sprintf("%s:%d", contractID, period)
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO payment_records (
+			payment_id, contract_id, period, amount_paid_stroops, amount_contracted_stroops,
+			stellar_tx_hash, is_underpayment
+		)
+		SELECT $1, $2, $3, $4, c.monthly_salary_stroops, $5, ($4 < c.monthly_salary_stroops)
+		FROM labour_contracts c WHERE c.contract_id = $2
+		ON CONFLICT (payment_id) DO NOTHING
+	`, paymentID, contractID, period, amountStroops, txHash)
+	return err
+}
+
+func (r *PostgresPayrollRepo) SaveMissedPayment(ctx context.Context, contractID string, period int, amountDue int64) error {
+	missedID := fmt.Sprintf("%s:missed:%d", contractID, period)
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO missed_payments (missed_id, contract_id, period, amount_due_stroops)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (contract_id, period) DO NOTHING
+	`, missedID, contractID, period, amountDue)
+	return err
+}
+
+func (r *PostgresPayrollRepo) GetPaymentHistory(ctx context.Context, contractID string) ([]PaymentRecord, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT contract_id, period, amount_paid_stroops, amount_contracted_stroops,
+		       stellar_tx_hash, is_underpayment
+		FROM payment_records
+		WHERE contract_id = $1
+		ORDER BY period DESC
+	`, contractID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var records []PaymentRecord
+	for rows.Next() {
+		var rec PaymentRecord
+		if err := rows.Scan(
+			&rec.ContractID, &rec.Period, &rec.AmountPaidStroops,
+			&rec.AmountContracted, &rec.StellarTxHash, &rec.IsUnderpayment,
+		); err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+	return records, rows.Err()
+}

@@ -33,10 +33,17 @@ type PayrollRepository interface {
 }
 
 type PaymentRecord struct {
-	ContractID           string
-	Period               int
-	AmountPaidStroops    int64
-	AmountContracted     int64
-	StellarTxHash        string
-	IsUnderpayment       bool
+	ContractID           string `json:"contractId"`
+	Period               int    `json:"period"`
+	AmountPaidStroops    int64  `json:"amountPaidStroops"`
+	AmountContracted     int64  `json:"amountContractedStroops"`
+	StellarTxHash        string `json:"stellarTxHash"`
+	IsUnderpayment       bool   `json:"isUnderpayment"`
+}
+
+// WorkerDeviceRepository stores worker Ed25519 public keys derived from PINs.
+type WorkerDeviceRepository interface {
+	Register(ctx context.Context, workerIDHash, publicKeyBase64 string) error
+	FindPublicKey(ctx context.Context, workerIDHash string) (string, error)
+	TouchLastSeen(ctx context.Context, workerIDHash string) error
 }
