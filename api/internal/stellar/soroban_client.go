@@ -11,7 +11,6 @@ import (
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/keypair"
 	"github.com/stellar/go/network"
-	"github.com/stellar/go/protocols/horizon"
 	"github.com/stellar/go/txnbuild"
 	"github.com/stellar/go/xdr"
 	"go.uber.org/zap"
@@ -121,7 +120,7 @@ func (c *SorobanClient) CommitContract(ctx context.Context, params CommitContrac
 		},
 	}
 
-	txHash, err = c.submitTransaction(ctx, invokeOp)
+	txHash, err = c.submitTransaction(ctx, &invokeOp)
 	if err != nil {
 		return "", "", fmt.Errorf("committing contract: %w", err)
 	}
@@ -147,7 +146,7 @@ func (c *SorobanClient) WorkerAcknowledge(ctx context.Context, contractID string
 		},
 	}
 
-	return c.submitTransaction(ctx, invokeOp)
+	return c.submitTransaction(ctx, &invokeOp)
 }
 
 // RecordPayment invokes PayrollLedger.record_payment on-chain.
@@ -175,7 +174,7 @@ func (c *SorobanClient) RecordPayment(ctx context.Context, params RecordPaymentP
 		},
 	}
 
-	return c.submitTransaction(ctx, invokeOp)
+	return c.submitTransaction(ctx, &invokeOp)
 }
 
 // RecordMissedPayment invokes PayrollLedger.record_missed_payment on-chain.
@@ -200,7 +199,7 @@ func (c *SorobanClient) RecordMissedPayment(ctx context.Context, params MissedPa
 		},
 	}
 
-	return c.submitTransaction(ctx, invokeOp)
+	return c.submitTransaction(ctx, &invokeOp)
 }
 
 // RaiseDispute invokes DisputeRegistry.raise_dispute on-chain.
@@ -237,7 +236,7 @@ func (c *SorobanClient) RaiseDispute(ctx context.Context, params RaiseDisputePar
 		},
 	}
 
-	txHash, err = c.submitTransaction(ctx, invokeOp)
+	txHash, err = c.submitTransaction(ctx, &invokeOp)
 	if err != nil {
 		return "", "", fmt.Errorf("raising dispute: %w", err)
 	}
@@ -272,7 +271,7 @@ func (c *SorobanClient) UpdateDisputeStatus(ctx context.Context, disputeID, stat
 		},
 	}
 
-	return c.submitTransaction(ctx, invokeOp)
+	return c.submitTransaction(ctx, &invokeOp)
 }
 
 // GetContractOnChain reads a contract directly from Soroban storage.
@@ -309,10 +308,7 @@ func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Opera
 		return "", fmt.Errorf("signing transaction: %w", err)
 	}
 
-	txe, err := tx.ToXDR()
-	if err != nil {
-		return "", fmt.Errorf("serialising transaction: %w", err)
-	}
+	txe := tx.ToXDR()
 
 	resp, err := c.horizon.SubmitTransactionWithOptions(
 		tx,
@@ -329,7 +325,7 @@ func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Opera
 // ── XDR helpers ───────────────────────────────────────────────────────────────
 
 func contractAddressFromStr(addr string) xdr.ScAddress {
-	var contractID xdr.Hash
+	var contractID xdr.ContractId
 	b, _ := hex.DecodeString(addr)
 	copy(contractID[:], b)
 	return xdr.ScAddress{
@@ -354,7 +350,8 @@ func scSymbol(s string) xdr.ScVal {
 }
 
 func scUint32(n uint32) xdr.ScVal {
-	return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &n}
+	v := xdr.Uint32(n)
+	return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &v}
 }
 
 func scInt128(n int64) xdr.ScVal {

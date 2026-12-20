@@ -2,8 +2,6 @@ package models
 
 import (
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // ContractStatus mirrors the on-chain ContractStatus enum.
