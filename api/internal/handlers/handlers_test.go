@@ -35,6 +35,9 @@ func (m *mockStellar) CommitContract(_ context.Context, _ stellar.CommitContract
 func (m *mockStellar) WorkerAcknowledge(_ context.Context, _ string) (string, error) {
 	return "tx_ack_1", nil
 }
+func (m *mockStellar) WorkerAcknowledgeSigned(_ context.Context, _ string, _, _ []byte) (string, error) {
+	return "tx_ack_signed_1", nil
+}
 func (m *mockStellar) RecordPayment(_ context.Context, _ stellar.RecordPaymentParams) (string, error) {
 	return "tx_pay_1", nil
 }

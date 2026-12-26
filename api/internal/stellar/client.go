@@ -14,6 +14,7 @@ import (
 type Client interface {
 	CommitContract(ctx context.Context, params CommitContractParams) (txHash, contractID string, err error)
 	WorkerAcknowledge(ctx context.Context, contractID string) (txHash string, err error)
+	WorkerAcknowledgeSigned(ctx context.Context, contractID string, workerPubKey, signature []byte) (txHash string, err error)
 	RecordPayment(ctx context.Context, params RecordPaymentParams) (txHash string, err error)
 	RecordMissedPayment(ctx context.Context, params MissedPaymentParams) (txHash string, err error)
 	RaiseDispute(ctx context.Context, params RaiseDisputeParams) (txHash, disputeID string, err error)
@@ -50,6 +51,7 @@ type MissedPaymentParams struct {
 
 type RaiseDisputeParams struct {
 	ContractID           string
+	EmployerAddress      string
 	WorkerIDHash         string
 	ClaimType            string
 	AmountClaimedStroops int64
