@@ -8,10 +8,10 @@
 │                                                                     │
 │  Worker (Android)         Employer (Browser)    Regulator (Browser) │
 │  React Native + Expo      Next.js 15 dashboard  Next.js 15 view     │
-│  PIN-derived Ed25519 key  Freighter wallet       Read-only JWT       │
+│  PIN-derived Ed25519 key  Varial / MetaMask     REGULATOR_ROLE JWT  │
 └──────────┬────────────────────────┬────────────────────┬────────────┘
            │                        │                    │
-           │ No wallet needed       │ Freighter signs    │ JWT + role
+           │ WorkerSmartAccount     │ Signs XDR in-app   │ JWT + role
            ▼                        ▼                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                     Go API (chi router)                             │
@@ -36,8 +36,10 @@
 │      Stellar Blockchain             │  │  score/employer
 │                                     │  │  score/wage-anomaly
 │  ContractRegistry                   │  │
-│  PayrollLedger                      │
-│  DisputeRegistry                    │
+│  PayrollLedger (SAC multi-ccy)      │
+│  DisputeRegistry (RBAC)             │
+│  WorkerSmartAccount (__check_auth)  │
+│  ZkWageVerifier                     │
 └─────────────────────────────────────┘
               │
             IPFS (Pinata)
@@ -65,7 +67,7 @@ App fetches IPFS document → computes SHA-256 → compares to on-chain terms_ha
          │
 Worker enters PIN → signWithPIN(payload, workerIdHash, pin) → signature
          │
-POST /api/v1/contracts/:id/acknowledge → Soroban worker_acknowledge()
+POST /api/v1/contracts/:id/acknowledge → Soroban worker_acknowledge_signed() (ed25519_verify)
 ```
 
 ## Worker authentication (no wallet)
@@ -78,7 +80,7 @@ phrase is not viable. Instead:
 3. The derived public key is registered with the Go backend.
 4. The private key is **never stored** — re-derived on demand.
 5. For every signed operation (acknowledge, dispute), the worker enters their PIN.
-6. The Go backend verifies the signature against the registered public key.
+6. Both the Go backend and the Soroban contracts (`ed25519_verify` / `WorkerSmartAccount.__check_auth`) verify the signature against the worker's public key.
 7. A short-lived JWT is issued for authenticated API calls.
 
 This gives cryptographic proof of worker authorisation without seed phrases,

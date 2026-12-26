@@ -39,13 +39,15 @@ Regulator reviews → resolution recorded on-chain
 
 ---
 
-## Three Soroban contracts
+## Five Soroban contracts & ZK circuit
 
-| Contract | Responsibility |
-|----------|---------------|
-| `ContractRegistry` | Commits contract CID + hash + financial terms. Worker acknowledgement. Status lifecycle. |
-| `PayrollLedger` | Records every payment (with Stellar TX hash) and every missed payment period. |
-| `DisputeRegistry` | Raises disputes with IPFS evidence hashes. Full status lifecycle with per-employer index for ML scoring. |
+| Component | Responsibility |
+|-----------|---------------|
+| `ContractRegistry` | Commits contract CID + hash + terms. On-chain `ed25519_verify` worker acknowledgement. RBAC, pause, and upgradeability. |
+| `PayrollLedger` | Multi-currency SAC settlements (`USDC`, `EURC`, `PYUSD`, `USDT0`), wage escrow (`escrow_deposit` / `release_escrow`), and missed payment tracking. |
+| `DisputeRegistry` | Raises disputes with on-chain `ed25519_verify` and IPFS evidence hashes. `REGULATOR_ROLE`-gated resolution lifecycle. |
+| `WorkerSmartAccount` | Soroban `__check_auth` custom account giving workers a non-custodial `C...` smart account controlled by their PIN-derived Ed25519 key. |
+| `ZkWageVerifier` | Verifies salted confidential wage commitments (`circuits/wage_compliance/src/main.nr`) and supports regulator audits without exposing salaries on-chain. |
 
 ---
 
@@ -53,9 +55,10 @@ Regulator reviews → resolution recorded on-chain
 
 | Layer | Technology | Why |
 |-------|-----------|-----|
-| Smart contracts | Rust / Soroban | Sub-cent fees, 5s finality, USDC native |
+| Smart contracts | Rust / Soroban | Sub-cent fees, 5s finality, SAC multi-currency (`USDC`, `EURC`, `PYUSD`, `USDT0`) |
+| ZK compliance | Noir (`wage_compliance`) | Confidential wage floor proofs without exposing exact salaries |
 | Worker mobile app | React Native + Expo | Android-first, offline QR viewing, PIN auth, APK sideload |
-| Employer/regulator web | Next.js 15 + Server Actions | IPFS upload server-side, credentials never reach browser |
+| Employer/regulator web | Next.js 15 + Server Actions | Varial (Freighter) & MetaMask signing, IPFS upload server-side |
 | API + event streamer | Go (chi) | Goroutines for ledger streaming, single binary, fast |
 | Fraud/wage ML | Python / FastAPI | scikit-learn, ILO wage reference data, isolated microservice |
 | Database | PostgreSQL | Off-chain mirror of on-chain state, payroll history |
@@ -72,7 +75,7 @@ Workers — low-income migrants in construction, domestic work, healthcare — c
 2. The app derives a signing key: `ed25519.fromSeed(SHA-256(worker_id_hash + ":" + pin))`
 3. The public key is registered with the backend. The private key is never stored.
 4. For every signed operation (acknowledge, raise dispute), the worker enters their PIN.
-5. The Go backend verifies the Ed25519 signature against the registered public key.
+5. The Go backend and Soroban smart contracts (`ed25519_verify` / `WorkerSmartAccount.__check_auth`) verify the Ed25519 signature against the worker's public key.
 6. A short-lived JWT is issued for authenticated API calls.
 
 This is implemented with `@noble/ed25519` (audited, pure JS, no native module).
@@ -115,7 +118,11 @@ WorkLedger/
 ├── contracts/                      # Soroban Rust contracts
 │   ├── contract-registry/
 │   ├── payroll-ledger/
-│   └── dispute-registry/
+│   ├── dispute-registry/
+│   ├── worker-account/             # Soroban __check_auth worker smart account
+│   └── zk-wage-verifier/           # Confidential wage commitment verifier
+├── circuits/
+│   └── wage_compliance/            # Noir ZK wage compliance circuit
 ├── api/                            # Go API (chi + pgx + stellar-go)
 │   ├── cmd/server/main.go
 │   └── internal/

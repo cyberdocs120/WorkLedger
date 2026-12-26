@@ -7,12 +7,12 @@
 | Rust | ≥ 1.81 | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 | wasm32 target | — | `rustup target add wasm32-unknown-unknown` |
 | stellar CLI | ≥ 0.9 | `cargo install --locked stellar-cli --features opt` |
-| Go | 1.23 | https://go.dev/dl |
+| Go | ≥ 1.25 | https://go.dev/dl |
 | Python | 3.12 | `pyenv install 3.12` |
 | Node.js | ≥ 22 | `nvm install 22` |
 | Docker + Compose | — | Local PostgreSQL + Redis |
 | Expo CLI | latest | `npm install -g expo-cli` |
-| Freighter wallet | latest | Chrome/Firefox extension |
+| Varial (Freighter) / MetaMask | latest | Browser wallet extension |
 
 ---
 
@@ -117,7 +117,12 @@ npx expo start
 | `DATABASE_URL` | Go API | PostgreSQL DSN |
 | `REDIS_URL` | Go API | Redis connection string |
 | `ML_SERVICE_URL` | Go API | Python ML service base URL |
-| `STELLAR_RPC_URL` | Go API | Soroban RPC endpoint |
+| `SOROBAN_RPC_URL` | Go API | Soroban JSON-RPC endpoint |
+| `CONTRACT_REGISTRY_ID` | Go API | Deployed `ContractRegistry` address (`C...`) |
+| `PAYROLL_LEDGER_ID` | Go API | Deployed `PayrollLedger` address (`C...`) |
+| `DISPUTE_REGISTRY_ID` | Go API | Deployed `DisputeRegistry` address (`C...`) |
+| `USDC_SAC_ID` | Scripts | Optional Stellar Asset Contract ID for USDC |
+| `ZK_VERIFIER_KEY_HASH` | Scripts | Optional 32-byte hex verifier key hash for `ZkWageVerifier` |
 | `STELLAR_NETWORK_PASSPHRASE` | Go API | Network passphrase |
 | `STELLAR_ADMIN_SECRET` | Go API | Admin key for Soroban calls |
 | `PINATA_API_KEY` | Go API | Pinata IPFS API key |
