@@ -4,6 +4,8 @@ members = [
     "contracts/contract-registry",
     "contracts/payroll-ledger",
     "contracts/dispute-registry",
+    "contracts/worker-account",
+    "contracts/zk-wage-verifier",
 ]
 
 [workspace.dependencies]
