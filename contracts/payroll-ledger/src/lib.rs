@@ -29,13 +29,23 @@ use soroban_sdk::{
     Address, Bytes, BytesN, Env, Symbol, Vec,
 };
 
+// ── Roles ─────────────────────────────────────────────────────────────────────
+
+pub const ADMIN_ROLE: Symbol = symbol_short!("ADMIN");
+pub const REGULATOR_ROLE: Symbol = symbol_short!("REGULATOR");
+pub const PAUSER_ROLE: Symbol = symbol_short!("PAUSER");
+
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    Role(Symbol, Address),
+    Paused,
     UsdcToken,
+    AllowlistedToken(Address),
+    ContractToken(BytesN<32>),
     EscrowBalance(BytesN<32>),
     Payment(BytesN<32>),
     ContractPayments(BytesN<32>),
@@ -97,12 +107,76 @@ impl PayrollLedger {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&DataKey::Role(ADMIN_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(REGULATOR_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(PAUSER_ROLE, admin), &true);
+        env.storage().persistent().set(&DataKey::Paused, &false);
     }
 
-    /// Configure the Stellar Asset Contract (SAC) address for USDC settlements.
+    pub fn grant_role(env: Env, role: Symbol, account: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Role(role, account), &true);
+    }
+
+    pub fn revoke_role(env: Env, role: Symbol, account: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().remove(&DataKey::Role(role, account));
+    }
+
+    pub fn has_role(env: Env, role: Symbol, account: Address) -> bool {
+        env.storage().persistent().get(&DataKey::Role(role, account)).unwrap_or(false)
+    }
+
+    pub fn pause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &true);
+    }
+
+    pub fn unpause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &false);
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        Self::require_admin(&env);
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
+    /// Configure the default Stellar Asset Contract (SAC) address (e.g. USDC)
+    /// and allowlist it automatically.
     pub fn set_usdc_token(env: Env, usdc_token: Address) {
         Self::require_admin(&env);
         env.storage().persistent().set(&DataKey::UsdcToken, &usdc_token);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AllowlistedToken(usdc_token), &symbol_short!("USDC"));
+    }
+
+    /// Allowlist a stablecoin SAC (e.g. USDC, EURC, PYUSD, USDT0) for payroll.
+    pub fn allowlist_token(env: Env, token_addr: Address, currency_symbol: Symbol) {
+        Self::require_admin(&env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AllowlistedToken(token_addr), &currency_symbol);
+    }
+
+    /// Assign an allowlisted stablecoin SAC to a specific labour contract.
+    pub fn set_contract_token(env: Env, contract_id: BytesN<32>, token_addr: Address) {
+        Self::require_admin(&env);
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::AllowlistedToken(token_addr.clone()))
+        {
+            panic!("token is not allowlisted");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContractToken(contract_id), &token_addr);
+    }
+
+    pub fn get_contract_token(env: Env, contract_id: BytesN<32>) -> Address {
+        Self::resolve_token(&env, &contract_id)
     }
 
     /// Pay wages directly on-chain in USDC via the Stellar Asset Contract (SAC).
@@ -127,8 +201,8 @@ impl PayrollLedger {
             panic!("payment amount must be positive");
         }
 
-        let usdc = Self::require_usdc_token(&env);
-        let token_client = token::Client::new(&env, &usdc);
+        let token_addr = Self::resolve_token(&env, &contract_id);
+        let token_client = token::Client::new(&env, &token_addr);
         token_client.transfer(&employer, &worker_payout, &amount_paid_stroops);
 
         Self::save_payment_record(
@@ -154,8 +228,8 @@ impl PayrollLedger {
             panic!("deposit amount must be positive");
         }
 
-        let usdc = Self::require_usdc_token(&env);
-        let token_client = token::Client::new(&env, &usdc);
+        let token_addr = Self::resolve_token(&env, &contract_id);
+        let token_client = token::Client::new(&env, &token_addr);
         token_client.transfer(&employer, &env.current_contract_address(), &amount_stroops);
 
         let current: i128 = env
@@ -200,8 +274,8 @@ impl PayrollLedger {
             panic!("insufficient escrow balance");
         }
 
-        let usdc = Self::require_usdc_token(&env);
-        let token_client = token::Client::new(&env, &usdc);
+        let token_addr = Self::resolve_token(&env, &contract_id);
+        let token_client = token::Client::new(&env, &token_addr);
         token_client.transfer(&env.current_contract_address(), &worker_payout, &amount_stroops);
 
         let remaining = balance - amount_stroops;
@@ -381,6 +455,17 @@ impl PayrollLedger {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+    }
+
+    fn resolve_token(env: &Env, contract_id: &BytesN<32>) -> Address {
+        if let Some(tok) = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractToken(contract_id.clone()))
+        {
+            return tok;
+        }
+        Self::require_usdc_token(env)
     }
 
     fn require_usdc_token(env: &Env) -> Address {

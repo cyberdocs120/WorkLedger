@@ -39,8 +39,14 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, String, Symbol,
+    Address, Bytes, BytesN, Env, Symbol,
 };
+
+// ── Roles ─────────────────────────────────────────────────────────────────────
+
+pub const ADMIN_ROLE: Symbol = symbol_short!("ADMIN");
+pub const REGULATOR_ROLE: Symbol = symbol_short!("REGULATOR");
+pub const PAUSER_ROLE: Symbol = symbol_short!("PAUSER");
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -48,6 +54,8 @@ use soroban_sdk::{
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    Role(Symbol, Address),
+    Paused,
     Contract(BytesN<32>),
     ContractCount,
     EmployerContracts(Address),
@@ -131,15 +139,59 @@ pub struct ContractRegistry;
 
 #[contractimpl]
 impl ContractRegistry {
-    /// One-time initialisation. `admin` is the backend oracle address.
+    /// One-time initialisation. Grants ADMIN, REGULATOR, and PAUSER roles to `admin`.
+    /// Call `grant_role(REGULATOR, regulator_addr)` & `revoke_role(REGULATOR, admin)`
+    /// to separate regulator authority to a labour ministry / NGO multisig.
     pub fn init(env: Env, admin: Address) {
         if env.storage().persistent().has(&DataKey::Admin) {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&DataKey::Role(ADMIN_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(REGULATOR_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(PAUSER_ROLE, admin), &true);
+        env.storage().persistent().set(&DataKey::Paused, &false);
         env.storage()
             .persistent()
             .set(&DataKey::ContractCount, &0u64);
+    }
+
+    // ── AccessControl, Pausable & Upgradeable ────────────────────────────────
+
+    pub fn grant_role(env: Env, role: Symbol, account: Address) {
+        Self::require_role(&env, ADMIN_ROLE);
+        env.storage().persistent().set(&DataKey::Role(role, account), &true);
+    }
+
+    pub fn revoke_role(env: Env, role: Symbol, account: Address) {
+        Self::require_role(&env, ADMIN_ROLE);
+        env.storage().persistent().remove(&DataKey::Role(role, account));
+    }
+
+    pub fn has_role(env: Env, role: Symbol, account: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Role(role, account))
+            .unwrap_or(false)
+    }
+
+    pub fn pause(env: Env) {
+        Self::require_role(&env, PAUSER_ROLE);
+        env.storage().persistent().set(&DataKey::Paused, &true);
+    }
+
+    pub fn unpause(env: Env) {
+        Self::require_role(&env, PAUSER_ROLE);
+        env.storage().persistent().set(&DataKey::Paused, &false);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().persistent().get(&DataKey::Paused).unwrap_or(false)
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        Self::require_role(&env, ADMIN_ROLE);
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
     }
 
     /// Employer commits a new labour contract on-chain.
@@ -160,6 +212,7 @@ impl ContractRegistry {
         monthly_salary_stroops: i128,
         duration_months: u32,
     ) -> LabourContract {
+        Self::require_not_paused(&env);
         employer.require_auth();
 
         if env
@@ -339,12 +392,36 @@ impl ContractRegistry {
     }
 
     fn require_admin(env: &Env) {
+        Self::require_role(env, ADMIN_ROLE);
+    }
+
+    fn require_role(env: &Env, role: Symbol) {
         let admin: Address = env
             .storage()
             .persistent()
             .get(&DataKey::Admin)
             .expect("not initialised");
-        admin.require_auth();
+        if role == ADMIN_ROLE {
+            admin.require_auth();
+            return;
+        }
+        // Check if caller is an account holding `role`
+        if env
+            .storage()
+            .persistent()
+            .get(&DataKey::Role(role, admin.clone()))
+            .unwrap_or(false)
+        {
+            admin.require_auth();
+        } else {
+            panic!("missing required role");
+        }
+    }
+
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
     }
 
     fn get_contract_internal(env: &Env, contract_id: &BytesN<32>) -> LabourContract {

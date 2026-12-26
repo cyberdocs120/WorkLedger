@@ -38,12 +38,20 @@ use soroban_sdk::{
     Address, Bytes, BytesN, Env, Symbol, Vec,
 };
 
+// ── Roles ─────────────────────────────────────────────────────────────────────
+
+pub const ADMIN_ROLE: Symbol = symbol_short!("ADMIN");
+pub const REGULATOR_ROLE: Symbol = symbol_short!("REGULATOR");
+pub const PAUSER_ROLE: Symbol = symbol_short!("PAUSER");
+
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    Role(Symbol, Address),
+    Paused,
     Dispute(BytesN<32>),
     ContractDisputes(BytesN<32>),
     EmployerDisputes(Address),
@@ -115,6 +123,39 @@ impl DisputeRegistry {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&DataKey::Role(ADMIN_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(REGULATOR_ROLE, admin.clone()), &true);
+        env.storage().persistent().set(&DataKey::Role(PAUSER_ROLE, admin), &true);
+        env.storage().persistent().set(&DataKey::Paused, &false);
+    }
+
+    pub fn grant_role(env: Env, role: Symbol, account: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Role(role, account), &true);
+    }
+
+    pub fn revoke_role(env: Env, role: Symbol, account: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().remove(&DataKey::Role(role, account));
+    }
+
+    pub fn has_role(env: Env, role: Symbol, account: Address) -> bool {
+        env.storage().persistent().get(&DataKey::Role(role, account)).unwrap_or(false)
+    }
+
+    pub fn pause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &true);
+    }
+
+    pub fn unpause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Paused, &false);
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        Self::require_admin(&env);
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
     }
 
     /// Raise a new dispute with an on-chain Ed25519 signature from the worker.
@@ -178,45 +219,48 @@ impl DisputeRegistry {
         )
     }
 
-    /// Move dispute to UnderReview.
-    pub fn assign_reviewer(env: Env, dispute_id: BytesN<32>) -> Dispute {
-        Self::require_admin(&env);
+    /// Move dispute to UnderReview (requires REGULATOR_ROLE).
+    pub fn assign_reviewer(env: Env, regulator: Address, dispute_id: BytesN<32>) -> Dispute {
+        Self::require_role_account(&env, REGULATOR_ROLE, &regulator);
         Self::set_status(&env, dispute_id, DisputeStatus::UnderReview, None)
     }
 
-    /// Resolve in favour of the worker.
+    /// Resolve in favour of the worker (requires REGULATOR_ROLE).
     pub fn resolve_worker_favour(
         env: Env,
+        regulator: Address,
         dispute_id: BytesN<32>,
         resolution_cid: Option<Bytes>,
     ) -> Dispute {
-        Self::require_admin(&env);
+        Self::require_role_account(&env, REGULATOR_ROLE, &regulator);
         Self::set_status(&env, dispute_id, DisputeStatus::ResolvedWorkerFavour, resolution_cid)
     }
 
-    /// Resolve in favour of the employer.
+    /// Resolve in favour of the employer (requires REGULATOR_ROLE).
     pub fn resolve_employer_favour(
         env: Env,
+        regulator: Address,
         dispute_id: BytesN<32>,
         resolution_cid: Option<Bytes>,
     ) -> Dispute {
-        Self::require_admin(&env);
+        Self::require_role_account(&env, REGULATOR_ROLE, &regulator);
         Self::set_status(&env, dispute_id, DisputeStatus::ResolvedEmployerFavour, resolution_cid)
     }
 
-    /// Mark as settled (mutual agreement).
+    /// Mark as settled (requires REGULATOR_ROLE).
     pub fn resolve_settled(
         env: Env,
+        regulator: Address,
         dispute_id: BytesN<32>,
         resolution_cid: Option<Bytes>,
     ) -> Dispute {
-        Self::require_admin(&env);
+        Self::require_role_account(&env, REGULATOR_ROLE, &regulator);
         Self::set_status(&env, dispute_id, DisputeStatus::ResolvedSettled, resolution_cid)
     }
 
-    /// Escalate to a government labour regulator.
-    pub fn escalate(env: Env, dispute_id: BytesN<32>) -> Dispute {
-        Self::require_admin(&env);
+    /// Escalate to a government labour regulator (requires REGULATOR_ROLE).
+    pub fn escalate(env: Env, regulator: Address, dispute_id: BytesN<32>) -> Dispute {
+        Self::require_role_account(&env, REGULATOR_ROLE, &regulator);
         Self::set_status(&env, dispute_id, DisputeStatus::EscalatedToRegulator, None)
     }
 
@@ -284,6 +328,18 @@ impl DisputeRegistry {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+    }
+
+    fn require_role_account(env: &Env, role: Symbol, caller: &Address) {
+        caller.require_auth();
+        let has: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Role(role, caller.clone()))
+            .unwrap_or(false);
+        if !has {
+            panic!("caller missing required role");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -401,17 +457,42 @@ mod tests {
             &cid(&env), &id(&env, 13),
         );
 
-        client.assign_reviewer(&id(&env, 10));
+        client.assign_reviewer(&admin, &id(&env, 10));
         assert_eq!(
             client.get_dispute(&id(&env, 10)).status,
             DisputeStatus::UnderReview
         );
 
-        client.resolve_worker_favour(&id(&env, 10), &None);
+        client.resolve_worker_favour(&admin, &id(&env, 10), &None);
         assert_eq!(
             client.get_dispute(&id(&env, 10)).status,
             DisputeStatus::ResolvedWorkerFavour
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "caller missing required role")]
+    fn test_non_regulator_cannot_resolve_dispute() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract = env.register_contract(None, DisputeRegistry);
+        let client = DisputeRegistryClient::new(&env, &contract);
+        let admin = Address::generate(&env);
+        let regulator = Address::generate(&env);
+        client.init(&admin);
+        client.grant_role(&REGULATOR_ROLE, &regulator);
+        client.revoke_role(&REGULATOR_ROLE, &admin);
+
+        let employer = Address::generate(&env);
+        client.raise_dispute(
+            &id(&env, 70), &id(&env, 71), &employer, &id(&env, 72),
+            &ClaimType::WageTheft, &1_000_000_000i128,
+            &cid(&env), &id(&env, 73),
+        );
+
+        // Admin no longer has REGULATOR_ROLE, so this must panic
+        client.resolve_worker_favour(&admin, &id(&env, 70), &None);
     }
 
     #[test]
