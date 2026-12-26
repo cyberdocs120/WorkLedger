@@ -137,6 +137,10 @@ impl PayrollLedger {
         env.storage().persistent().set(&DataKey::Paused, &false);
     }
 
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().persistent().get(&DataKey::Paused).unwrap_or(false)
+    }
+
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
         Self::require_admin(&env);
         env.deployer().update_current_contract_wasm(new_wasm_hash);
@@ -192,6 +196,7 @@ impl PayrollLedger {
         amount_paid_stroops: i128,
         amount_contracted_stroops: i128,
     ) -> PaymentRecord {
+        Self::require_not_paused(&env);
         employer.require_auth();
 
         if env.storage().persistent().has(&DataKey::Payment(payment_id.clone())) {
@@ -223,6 +228,7 @@ impl PayrollLedger {
         employer: Address,
         amount_stroops: i128,
     ) -> i128 {
+        Self::require_not_paused(&env);
         employer.require_auth();
         if amount_stroops <= 0 {
             panic!("deposit amount must be positive");
@@ -256,6 +262,7 @@ impl PayrollLedger {
         amount_stroops: i128,
         amount_contracted_stroops: i128,
     ) -> PaymentRecord {
+        Self::require_not_paused(&env);
         Self::require_admin(&env);
 
         if env.storage().persistent().has(&DataKey::Payment(payment_id.clone())) {
@@ -312,6 +319,7 @@ impl PayrollLedger {
         amount_contracted_stroops: i128,
         stellar_tx_hash: Bytes,
     ) -> PaymentRecord {
+        Self::require_not_paused(&env);
         Self::require_admin(&env);
 
         if env
@@ -455,6 +463,12 @@ impl PayrollLedger {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+    }
+
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
     }
 
     fn resolve_token(env: &Env, contract_id: &BytesN<32>) -> Address {

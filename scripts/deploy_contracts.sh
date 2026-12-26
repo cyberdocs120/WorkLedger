@@ -48,6 +48,7 @@ ADMIN=$(stellar account address --source "$DEPLOYER_SECRET")
 REGISTRY_ID=$(deploy   "ContractRegistry" "$WASM/contract_registry.wasm")
 PAYROLL_ID=$(deploy    "PayrollLedger"    "$WASM/payroll_ledger.wasm")
 DISPUTE_ID=$(deploy    "DisputeRegistry"  "$WASM/dispute_registry.wasm")
+ZK_VERIFIER_ID=$(deploy "ZkWageVerifier"  "$WASM/zk_wage_verifier.wasm")
 
 echo ""
 echo "Initialising..."
@@ -57,11 +58,22 @@ for contract_id in "$REGISTRY_ID" "$PAYROLL_ID" "$DISPUTE_ID"; do
     -- init --admin "$ADMIN"
 done
 
+VK_HASH="${ZK_VERIFIER_KEY_HASH:-0000000000000000000000000000000000000000000000000000000000000001}"
+eval stellar contract invoke --id "$ZK_VERIFIER_ID" $ARGS \
+  -- init --admin "$ADMIN" --verifier_key_hash "$VK_HASH"
+
+if [[ -n "${USDC_SAC_ID:-}" ]]; then
+  echo "Configuring USDC SAC ($USDC_SAC_ID) on PayrollLedger..."
+  eval stellar contract invoke --id "$PAYROLL_ID" $ARGS \
+    -- set_usdc_token --usdc_token "$USDC_SAC_ID"
+fi
+
 cat > .env.contracts <<EOF
 # Auto-generated — do not commit
 CONTRACT_REGISTRY_ID=$REGISTRY_ID
 PAYROLL_LEDGER_ID=$PAYROLL_ID
 DISPUTE_REGISTRY_ID=$DISPUTE_ID
+ZK_WAGE_VERIFIER_ID=$ZK_VERIFIER_ID
 EOF
 
 echo ""

@@ -153,6 +153,10 @@ impl DisputeRegistry {
         env.storage().persistent().set(&DataKey::Paused, &false);
     }
 
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().persistent().get(&DataKey::Paused).unwrap_or(false)
+    }
+
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
         Self::require_admin(&env);
         env.deployer().update_current_contract_wasm(new_wasm_hash);
@@ -176,6 +180,7 @@ impl DisputeRegistry {
         evidence_cid: Bytes,
         evidence_hash: BytesN<32>,
     ) -> Dispute {
+        Self::require_not_paused(&env);
         let mut msg = Bytes::from_array(&env, &contract_id.to_array());
         msg.append(&Bytes::from_array(&env, &evidence_hash.to_array()));
         env.crypto().ed25519_verify(&worker_pubkey, &msg, &signature);
@@ -205,6 +210,7 @@ impl DisputeRegistry {
         evidence_cid: Bytes,
         evidence_hash: BytesN<32>,
     ) -> Dispute {
+        Self::require_not_paused(&env);
         Self::require_admin(&env);
         Self::create_dispute_record(
             &env,
@@ -328,6 +334,12 @@ impl DisputeRegistry {
             .get(&DataKey::Admin)
             .expect("not initialised");
         admin.require_auth();
+    }
+
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
     }
 
     fn require_role_account(env: &Env, role: Symbol, caller: &Address) {
