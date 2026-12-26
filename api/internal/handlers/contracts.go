@@ -120,6 +120,67 @@ func (h *ContractHandler) Create(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// POST /api/v1/contracts/prepare
+// Builds and simulates a ContractRegistry.commit_contract transaction for
+// browser-wallet signing (Varial / Freighter / MetaMask).
+func (h *ContractHandler) PrepareCreate(w http.ResponseWriter, r *http.Request) {
+	var req models.CreateContractRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if errMsg := validateCreateContractRequest(&req); errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+
+	salaryStroops := int64(req.MonthlySalaryUSDC * 10_000_000)
+	unsignedXDR, contractID, err := h.stellar.PrepareCommitContractTx(r.Context(), stellar.CommitContractParams{
+		EmployerAddress:      req.EmployerAddress,
+		WorkerIDHash:         req.WorkerIDHash,
+		TermsCID:             req.TermsCID,
+		TermsHash:            req.TermsHash,
+		JobCategory:          string(req.JobCategory),
+		DestinationCountry:   req.DestinationCountry,
+		Currency:             req.Currency,
+		MonthlySalaryStroops: salaryStroops,
+		DurationMonths:       req.DurationMonths,
+	})
+	if err != nil {
+		h.log.Error("failed to prepare contract tx", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to prepare contract transaction")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"contractId":  contractID,
+		"unsignedXdr": unsignedXDR,
+	})
+}
+
+// POST /api/v1/contracts/submit-signed
+// Submits a browser-wallet signed XDR transaction to Soroban RPC.
+func (h *ContractHandler) SubmitSigned(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SignedXDR string `json:"signedXdr"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SignedXDR == "" {
+		writeError(w, http.StatusBadRequest, "signedXdr is required")
+		return
+	}
+
+	txHash, err := h.stellar.SubmitSignedTx(r.Context(), body.SignedXDR)
+	if err != nil {
+		h.log.Error("failed to submit signed tx", zap.Error(err))
+		writeError(w, http.StatusInternalServerError, "failed to submit signed transaction")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"stellarTxHash": txHash,
+	})
+}
+
 // GET /api/v1/contracts/{contractId}
 // Returns the full contract detail (employer and regulator view).
 func (h *ContractHandler) Get(w http.ResponseWriter, r *http.Request) {

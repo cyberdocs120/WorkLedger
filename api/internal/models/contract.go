@@ -41,6 +41,7 @@ type LabourContract struct {
 	TermsHash              string         `db:"terms_hash"               json:"termsHash"`
 	JobCategory            JobCategory    `db:"job_category"             json:"jobCategory"`
 	DestinationCountry     string         `db:"destination_country"      json:"destinationCountry"`
+	Currency               string         `db:"currency"                 json:"currency,omitempty"`
 	MonthlySalaryStroops   int64          `db:"monthly_salary_stroops"   json:"monthlySalaryStroops"`
 	DurationMonths         int            `db:"duration_months"          json:"durationMonths"`
 	CommittedAt            time.Time      `db:"committed_at"             json:"committedAt"`
@@ -66,7 +67,9 @@ type CreateContractRequest struct {
 	TermsHash            string      `json:"termsHash"            validate:"required,len=64,hexadecimal"`
 	JobCategory          JobCategory `json:"jobCategory"          validate:"required"`
 	DestinationCountry   string      `json:"destinationCountry"   validate:"required,len=2"`
-	// Monthly salary in USDC (not stroops — API accepts human-readable USDC).
+	// Settlement stablecoin: USDC (default), EURC, PYUSD, or USDT0.
+	Currency             string      `json:"currency,omitempty"`
+	// Monthly salary in stablecoin units (not stroops — API accepts human-readable amount).
 	MonthlySalaryUSDC    float64     `json:"monthlySalaryUsdc"    validate:"required,gt=0"`
 	DurationMonths       int         `json:"durationMonths"       validate:"required,min=1,max=60"`
 }

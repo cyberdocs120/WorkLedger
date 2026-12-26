@@ -140,6 +140,10 @@ func newRouter(
 		// Contracts & payroll
 		r.With(middleware.RequireRole("employer", "operator")).
 			Post("/api/v1/contracts", contractHandler.Create)
+		r.With(middleware.RequireRole("employer", "operator")).
+			Post("/api/v1/contracts/prepare", contractHandler.PrepareCreate)
+		r.With(middleware.RequireRole("employer", "operator")).
+			Post("/api/v1/contracts/submit-signed", contractHandler.SubmitSigned)
 		r.Get("/api/v1/contracts/{contractId}", contractHandler.Get)
 		r.With(middleware.RequireRole("employer", "operator", "worker")).
 			Post("/api/v1/contracts/{contractId}/acknowledge", contractHandler.Acknowledge)

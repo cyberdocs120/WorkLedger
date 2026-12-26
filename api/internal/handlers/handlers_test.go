@@ -32,6 +32,12 @@ type mockStellar struct{}
 func (m *mockStellar) CommitContract(_ context.Context, _ stellar.CommitContractParams) (string, string, error) {
 	return "tx_commit_1", "contract_1", nil
 }
+func (m *mockStellar) PrepareCommitContractTx(_ context.Context, _ stellar.CommitContractParams) (string, string, error) {
+	return "AAAA_unsigned_xdr", "contract_1", nil
+}
+func (m *mockStellar) SubmitSignedTx(_ context.Context, _ string) (string, error) {
+	return "tx_signed_1", nil
+}
 func (m *mockStellar) WorkerAcknowledge(_ context.Context, _ string) (string, error) {
 	return "tx_ack_1", nil
 }

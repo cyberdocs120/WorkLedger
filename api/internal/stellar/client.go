@@ -13,6 +13,8 @@ import (
 // A mock is used in tests.
 type Client interface {
 	CommitContract(ctx context.Context, params CommitContractParams) (txHash, contractID string, err error)
+	PrepareCommitContractTx(ctx context.Context, params CommitContractParams) (unsignedXDR, contractID string, err error)
+	SubmitSignedTx(ctx context.Context, signedXDR string) (txHash string, err error)
 	WorkerAcknowledge(ctx context.Context, contractID string) (txHash string, err error)
 	WorkerAcknowledgeSigned(ctx context.Context, contractID string, workerPubKey, signature []byte) (txHash string, err error)
 	RecordPayment(ctx context.Context, params RecordPaymentParams) (txHash string, err error)
@@ -31,6 +33,7 @@ type CommitContractParams struct {
 	TermsHash            string
 	JobCategory          string
 	DestinationCountry   string
+	Currency             string
 	MonthlySalaryStroops int64
 	DurationMonths       int
 }

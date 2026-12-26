@@ -86,36 +86,78 @@ func NewSorobanClient(log *zap.Logger) (*SorobanClient, error) {
 
 // CommitContract invokes ContractRegistry.commit_contract on-chain.
 func (c *SorobanClient) CommitContract(ctx context.Context, params CommitContractParams) (txHash, contractID string, err error) {
-	now := time.Now().UTC()
-	contractID = DeriveContractID(params.EmployerAddress, params.WorkerIDHash, now)
+	contractID, invokeOp, err := c.buildCommitContractOp(params)
+	if err != nil {
+		return "", "", err
+	}
+	txHash, err = c.submitTransaction(ctx, invokeOp)
+	if err != nil {
+		return "", "", fmt.Errorf("committing contract: %w", err)
+	}
+	return txHash, contractID, nil
+}
 
-	c.log.Info("committing contract on-chain",
+// PrepareCommitContractTx builds and simulates a ContractRegistry.commit_contract
+// transaction for the employer's Stellar account (e.g. Varial/Freighter or MetaMask),
+// returning the assembled unsigned XDR (with SorobanData footprint & resource fee)
+// so the employer can sign in-browser without exposing private keys to the backend.
+func (c *SorobanClient) PrepareCommitContractTx(ctx context.Context, params CommitContractParams) (unsignedXDR, contractID string, err error) {
+	contractID, invokeOp, err := c.buildCommitContractOp(params)
+	if err != nil {
+		return "", "", err
+	}
+	assembledTx, err := c.assembleTransaction(ctx, params.EmployerAddress, invokeOp)
+	if err != nil {
+		return "", "", fmt.Errorf("preparing commit_contract tx: %w", err)
+	}
+	unsignedXDR, err = assembledTx.Base64()
+	if err != nil {
+		return "", "", fmt.Errorf("encoding prepared tx: %w", err)
+	}
+	return unsignedXDR, contractID, nil
+}
+
+// SubmitSignedTx submits a browser-signed Soroban transaction (e.g. from Varial or MetaMask)
+// to Soroban RPC and waits for finality.
+func (c *SorobanClient) SubmitSignedTx(ctx context.Context, signedXDR string) (string, error) {
+	sendRes, err := c.rpc.SendTransaction(ctx, signedXDR)
+	if err != nil {
+		return "", fmt.Errorf("sending signed tx: %w", err)
+	}
+	return c.waitForFinality(ctx, sendRes.Hash)
+}
+
+func (c *SorobanClient) buildCommitContractOp(params CommitContractParams) (string, *txnbuild.InvokeHostFunction, error) {
+	now := time.Now().UTC()
+	contractID := DeriveContractID(params.EmployerAddress, params.WorkerIDHash, now)
+
+	c.log.Info("building commit_contract op",
 		zap.String("contractId", contractID),
 		zap.String("employer", params.EmployerAddress),
 	)
 
 	contractAddr, err := contractAddressFromStr(c.contractIDs.ContractRegistry)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid CONTRACT_REGISTRY_ID: %w", err)
+		return "", nil, fmt.Errorf("invalid CONTRACT_REGISTRY_ID: %w", err)
 	}
 	contractIDBytes, err := hex.DecodeString(contractID)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid contract ID hex: %w", err)
+		return "", nil, fmt.Errorf("invalid contract ID hex: %w", err)
 	}
 	termsHashBytes, err := hex.DecodeString(params.TermsHash)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid terms hash hex: %w", err)
+		return "", nil, fmt.Errorf("invalid terms hash hex: %w", err)
 	}
 	workerIDHashBytes, err := hex.DecodeString(params.WorkerIDHash)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid worker ID hash hex: %w", err)
+		return "", nil, fmt.Errorf("invalid worker ID hash hex: %w", err)
 	}
 	empAddrVal, err := scAddress(params.EmployerAddress)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid employer address: %w", err)
+		return "", nil, fmt.Errorf("invalid employer address: %w", err)
 	}
 
-	invokeOp := txnbuild.InvokeHostFunction{
+	invokeOp := &txnbuild.InvokeHostFunction{
 		HostFunction: xdr.HostFunction{
 			Type: xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
 			InvokeContract: &xdr.InvokeContractArgs{
@@ -135,13 +177,7 @@ func (c *SorobanClient) CommitContract(ctx context.Context, params CommitContrac
 			},
 		},
 	}
-
-	txHash, err = c.submitTransaction(ctx, &invokeOp)
-	if err != nil {
-		return "", "", fmt.Errorf("committing contract: %w", err)
-	}
-
-	return txHash, contractID, nil
+	return contractID, invokeOp, nil
 }
 
 // WorkerAcknowledge invokes ContractRegistry.worker_acknowledge on-chain.
@@ -354,7 +390,15 @@ func (c *SorobanClient) UpdateDisputeStatus(ctx context.Context, disputeID, stat
 		return "", fmt.Errorf("unknown dispute status: %s", status)
 	}
 
-	args := xdr.ScVec{scBytes(disputeIDBytes)}
+	var args xdr.ScVec
+	if status != "Withdrawn" {
+		regulatorAddr, err := scAddress(c.adminKeypair.Address())
+		if err != nil {
+			return "", fmt.Errorf("invalid regulator address: %w", err)
+		}
+		args = append(args, regulatorAddr)
+	}
+	args = append(args, scBytes(disputeIDBytes))
 	if resolutionCID != nil {
 		args = append(args, scBytes([]byte(*resolutionCID)))
 	} else if statusNeedsResolutionArg(status) {
@@ -427,11 +471,29 @@ func (c *SorobanClient) GetContractOnChain(ctx context.Context, contractID strin
 // ── Internal Soroban RPC transaction pipeline ────────────────────────────────
 
 func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Operation) (string, error) {
+	assembledTx, err := c.assembleTransaction(ctx, c.adminKeypair.Address(), op)
+	if err != nil {
+		return "", err
+	}
+
+	signedTx, err := assembledTx.Sign(c.networkPass, c.adminKeypair)
+	if err != nil {
+		return "", fmt.Errorf("signing transaction: %w", err)
+	}
+	signedB64, err := signedTx.Base64()
+	if err != nil {
+		return "", fmt.Errorf("encoding signed tx: %w", err)
+	}
+
+	return c.SubmitSignedTx(ctx, signedB64)
+}
+
+func (c *SorobanClient) assembleTransaction(ctx context.Context, sourceAccountID string, op txnbuild.Operation) (*txnbuild.Transaction, error) {
 	account, err := c.horizon.AccountDetail(horizonclient.AccountRequest{
-		AccountID: c.adminKeypair.Address(),
+		AccountID: sourceAccountID,
 	})
 	if err != nil {
-		return "", fmt.Errorf("fetching admin account: %w", err)
+		return nil, fmt.Errorf("fetching account %s: %w", sourceAccountID, err)
 	}
 
 	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
@@ -442,35 +504,33 @@ func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Opera
 		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(30)},
 	})
 	if err != nil {
-		return "", fmt.Errorf("building transaction: %w", err)
+		return nil, fmt.Errorf("building transaction: %w", err)
 	}
 
 	unsignedB64, err := tx.Base64()
 	if err != nil {
-		return "", fmt.Errorf("encoding unsigned tx: %w", err)
+		return nil, fmt.Errorf("encoding unsigned tx: %w", err)
 	}
 
-	// 1. Simulate via Soroban RPC to obtain storage footprint and resource fee
 	sim, err := c.rpc.SimulateTransaction(ctx, unsignedB64)
 	if err != nil {
-		return "", fmt.Errorf("simulating transaction: %w", err)
+		return nil, fmt.Errorf("simulating transaction: %w", err)
 	}
 
 	rawData, err := base64.StdEncoding.DecodeString(sim.TransactionData)
 	if err != nil {
-		return "", fmt.Errorf("decoding simulation transactionData: %w", err)
+		return nil, fmt.Errorf("decoding simulation transactionData: %w", err)
 	}
 	var sorobanData xdr.SorobanTransactionData
 	if err := sorobanData.UnmarshalBinary(rawData); err != nil {
-		return "", fmt.Errorf("unmarshaling SorobanTransactionData: %w", err)
+		return nil, fmt.Errorf("unmarshaling SorobanTransactionData: %w", err)
 	}
 
 	resourceFee, err := strconv.ParseInt(sim.MinResourceFee, 10, 64)
 	if err != nil {
-		return "", fmt.Errorf("parsing minResourceFee %q: %w", sim.MinResourceFee, err)
+		return nil, fmt.Errorf("parsing minResourceFee %q: %w", sim.MinResourceFee, err)
 	}
 
-	// 2. Attach SorobanData and resource fee to the transaction envelope
 	env := tx.ToXDR()
 	if env.V1 != nil {
 		env.V1.Tx.Ext = xdr.TransactionExt{
@@ -481,34 +541,17 @@ func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Opera
 	}
 	envBytes, err := env.MarshalBinary()
 	if err != nil {
-		return "", fmt.Errorf("marshaling transaction with SorobanData: %w", err)
+		return nil, fmt.Errorf("marshaling transaction with SorobanData: %w", err)
 	}
 	genericTx, err := txnbuild.TransactionFromXDR(base64.StdEncoding.EncodeToString(envBytes))
 	if err != nil {
-		return "", fmt.Errorf("rebuilding transaction with SorobanData: %w", err)
+		return nil, fmt.Errorf("rebuilding transaction with SorobanData: %w", err)
 	}
 	assembledTx, ok := genericTx.Transaction()
 	if !ok {
-		return "", fmt.Errorf("expected non-fee-bump transaction")
+		return nil, fmt.Errorf("expected non-fee-bump transaction")
 	}
-
-	// 3. Sign and submit via Soroban RPC
-	signedTx, err := assembledTx.Sign(c.networkPass, c.adminKeypair)
-	if err != nil {
-		return "", fmt.Errorf("signing transaction: %w", err)
-	}
-	signedB64, err := signedTx.Base64()
-	if err != nil {
-		return "", fmt.Errorf("encoding signed tx: %w", err)
-	}
-
-	sendRes, err := c.rpc.SendTransaction(ctx, signedB64)
-	if err != nil {
-		return "", fmt.Errorf("sending transaction: %w", err)
-	}
-
-	// 4. Poll getTransaction for finality (up to 15s)
-	return c.waitForFinality(ctx, sendRes.Hash)
+	return assembledTx, nil
 }
 
 func (c *SorobanClient) waitForFinality(ctx context.Context, hash string) (string, error) {

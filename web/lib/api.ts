@@ -36,6 +36,7 @@ export interface CreateContractPayload {
   termsHash: string;
   jobCategory: string;
   destinationCountry: string;
+  currency?: 'USDC' | 'EURC' | 'PYUSD' | 'USDT0';
   monthlySalaryUsdc: number;
   durationMonths: number;
 }
@@ -61,6 +62,28 @@ export async function createContract(
   const { data } = await client.post('/api/v1/contracts', payload, {
     headers: { Authorization: `Bearer ${token}` },
   });
+  return data;
+}
+
+export async function prepareCreateContract(
+  payload: CreateContractPayload,
+  token: string
+): Promise<{ contractId: string; unsignedXdr: string }> {
+  const { data } = await client.post('/api/v1/contracts/prepare', payload, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return data;
+}
+
+export async function submitSignedContractTx(
+  signedXdr: string,
+  token: string
+): Promise<{ stellarTxHash: string }> {
+  const { data } = await client.post(
+    '/api/v1/contracts/submit-signed',
+    { signedXdr },
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
   return data;
 }
 
