@@ -64,11 +64,39 @@ func main() {
 	fraudScorer := fraud.NewHTTPScorer(mlServiceURL)
 
 	contractHandler := handlers.NewContractHandler(log, stellarClient, ipfsClient, fraudScorer, contractRepo)
-	disputeHandler := handlers.NewDisputeHandler(log, stellarClient, disputeRepo, deviceRepo)
+	disputeHandler := handlers.NewDisputeHandler(log, stellarClient, disputeRepo, deviceRepo).
+		WithContractRepo(contractRepo)
 	authHandler := handlers.NewAuthHandler(log, deviceRepo, jwtSecret)
 	payrollHandler := handlers.NewPayrollHandler(log, payrollRepo)
 
 	r := newRouter(log, jwtSecret, contractHandler, disputeHandler, authHandler, payrollHandler)
+
+	// ── Background Soroban streamer & payroll monitor ─────────────────────────
+
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+
+	var watchedContracts []string
+	for _, envKey := range []string{"CONTRACT_REGISTRY_ID", "PAYROLL_LEDGER_ID", "DISPUTE_REGISTRY_ID"} {
+		if id := os.Getenv(envKey); id != "" {
+			watchedContracts = append(watchedContracts, id)
+		}
+	}
+	if len(watchedContracts) > 0 {
+		rpcURL := envOr("SOROBAN_RPC_URL", "https://soroban-testnet.stellar.org")
+		streamer := stellar.NewLedgerStreamer(log, rpcURL, watchedContracts, 0)
+		streamer.On("ACKED", func(ctx context.Context, ev stellar.LedgerEvent) error {
+			return contractRepo.UpdateStatus(ctx, ev.ContractID, "Active")
+		})
+		go func() {
+			if err := streamer.Run(workerCtx); err != nil {
+				log.Warn("ledger streamer exited", zap.Error(err))
+			}
+		}()
+	}
+
+	monitor := stellar.NewPayrollMonitor(log, stellarClient, &dueRepoAdapter{repo: payrollRepo})
+	go monitor.Run(workerCtx)
 
 	// ── Server ────────────────────────────────────────────────────────────────
 
@@ -94,6 +122,7 @@ func main() {
 	<-quit
 
 	log.Info("shutting down gracefully...")
+	workerCancel()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -175,4 +204,23 @@ func mustEnv(key string, log *zap.Logger) string {
 		log.Fatal("required environment variable not set", zap.String("key", key))
 	}
 	return v
+}
+
+type dueRepoAdapter struct {
+	repo *db.PostgresPayrollRepo
+}
+
+func (a *dueRepoAdapter) GetDueContracts(ctx context.Context, period int) ([]stellar.DueContract, error) {
+	items, err := a.repo.GetDueContracts(ctx, period)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]stellar.DueContract, len(items))
+	for i, item := range items {
+		out[i] = stellar.DueContract{
+			ContractID:       item.ContractID,
+			AmountDueStroops: item.AmountDueStroops,
+		}
+	}
+	return out, nil
 }

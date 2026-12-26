@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -236,10 +237,32 @@ func (h *ContractHandler) Verify(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/contracts/{contractId}/acknowledge
 // Called by the backend after the worker confirms the QR scan and PIN signature.
+// If workerPubKey and workerPinSignature (base64) are provided, submits them
+// on-chain via WorkerAcknowledgeSigned for Soroban ed25519_verify.
 func (h *ContractHandler) Acknowledge(w http.ResponseWriter, r *http.Request) {
 	contractID := chi.URLParam(r, "contractId")
 
-	txHash, err := h.stellar.WorkerAcknowledge(r.Context(), contractID)
+	var body struct {
+		WorkerPubKey       string `json:"workerPubKey,omitempty"`
+		WorkerPINSignature string `json:"workerPinSignature,omitempty"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+
+	var txHash string
+	var err error
+	if body.WorkerPubKey != "" && body.WorkerPINSignature != "" {
+		pubKey, decErr1 := base64.StdEncoding.DecodeString(body.WorkerPubKey)
+		sig, decErr2 := base64.StdEncoding.DecodeString(body.WorkerPINSignature)
+		if decErr1 != nil || decErr2 != nil {
+			writeError(w, http.StatusBadRequest, "invalid base64 workerPubKey or workerPinSignature")
+			return
+		}
+		txHash, err = h.stellar.WorkerAcknowledgeSigned(r.Context(), contractID, pubKey, sig)
+	} else {
+		txHash, err = h.stellar.WorkerAcknowledge(r.Context(), contractID)
+	}
 	if err != nil {
 		h.log.Error("failed to acknowledge contract on-chain", zap.Error(err))
 		writeError(w, http.StatusInternalServerError, "failed to acknowledge contract")

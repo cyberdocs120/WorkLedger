@@ -350,3 +350,39 @@ func (r *PostgresPayrollRepo) GetPaymentHistory(ctx context.Context, contractID 
 	}
 	return records, rows.Err()
 }
+
+// DueContractInfo represents an active contract missing a payment record for a period.
+type DueContractInfo struct {
+	ContractID       string
+	AmountDueStroops int64
+}
+
+// GetDueContracts returns active contracts that have no payment or missed-payment
+// record for the given YYYYMM period.
+func (r *PostgresPayrollRepo) GetDueContracts(ctx context.Context, period int) ([]DueContractInfo, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT c.contract_id, c.monthly_salary_stroops
+		FROM labour_contracts c
+		WHERE c.status = 'Active'
+		  AND NOT EXISTS (
+			SELECT 1 FROM payment_records p WHERE p.contract_id = c.contract_id AND p.period = $1
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM missed_payments m WHERE m.contract_id = c.contract_id AND m.period = $1
+		  )
+	`, period)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var due []DueContractInfo
+	for rows.Next() {
+		var item DueContractInfo
+		if err := rows.Scan(&item.ContractID, &item.AmountDueStroops); err != nil {
+			return nil, err
+		}
+		due = append(due, item)
+	}
+	return due, rows.Err()
+}

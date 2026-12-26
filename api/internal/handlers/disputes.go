@@ -16,10 +16,16 @@ import (
 
 // DisputeHandler handles dispute lifecycle endpoints.
 type DisputeHandler struct {
-	log     *zap.Logger
-	stellar stellar.Client
-	repo    db.DisputeRepository
-	devices db.WorkerDeviceRepository
+	log       *zap.Logger
+	stellar   stellar.Client
+	repo      db.DisputeRepository
+	devices   db.WorkerDeviceRepository
+	contracts db.ContractRepository
+}
+
+func (h *DisputeHandler) WithContractRepo(contracts db.ContractRepository) *DisputeHandler {
+	h.contracts = contracts
+	return h
 }
 
 func NewDisputeHandler(
@@ -66,9 +72,17 @@ func (h *DisputeHandler) Raise(w http.ResponseWriter, r *http.Request) {
 
 	amountStroops := int64(req.AmountClaimedUSDC * 10_000_000)
 
+	employerAddr := ""
+	if h.contracts != nil {
+		if c, findErr := h.contracts.FindByID(r.Context(), req.ContractID); findErr == nil && c != nil {
+			employerAddr = c.EmployerAddress
+		}
+	}
+
 	// Commit to Soroban DisputeRegistry
 	txHash, disputeID, err := h.stellar.RaiseDispute(r.Context(), stellar.RaiseDisputeParams{
 		ContractID:           req.ContractID,
+		EmployerAddress:      employerAddr,
 		WorkerIDHash:         req.WorkerIDHash,
 		ClaimType:            string(req.ClaimType),
 		AmountClaimedStroops: amountStroops,
