@@ -17,10 +17,23 @@ import { useState, useTransition } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { createContractAction, uploadContractAction, checkWageAction } from './actions';
+import {
+  createContractAction,
+  prepareContractAction,
+  submitSignedContractAction,
+  uploadContractAction,
+  checkWageAction,
+} from './actions';
 import { FraudScoreIndicator } from '../../../components/FraudScoreIndicator';
 import { WageReferenceCard } from '../../../components/WageReferenceCard';
 import { ContractQRCode } from '../../../components/ContractQRCode';
+import { WalletConnectButton } from '../../../components/WalletConnectButton';
+import {
+  signSorobanXDR,
+  SUPPORTED_CURRENCIES,
+  type ConnectedWallet,
+  type SupportedCurrency,
+} from '../../../../lib/wallet';
 
 const JOB_CATEGORIES = [
   'DomesticWork', 'Construction', 'Agriculture', 'Healthcare',
@@ -44,6 +57,7 @@ const schema = z.object({
     .regex(/^[0-9a-f]+$/, 'Must be hex'),
   jobCategory: z.enum(JOB_CATEGORIES),
   destinationCountry: z.string().length(2),
+  currency: z.enum(['USDC', 'EURC', 'PYUSD', 'USDT0']).default('USDC'),
   monthlySalaryUsdc: z.coerce.number().positive('Salary must be positive'),
   durationMonths: z.coerce.number().int().min(1).max(60),
 });
@@ -57,10 +71,12 @@ export default function NewContractPage() {
   const [fraudScore, setFraudScore] = useState<{ score: number; flags: string[] } | null>(null);
   const [wageCheck, setWageCheck] = useState<any>(null);
   const [createdContractId, setCreatedContractId] = useState<string | null>(null);
+  const [wallet, setWallet] = useState<ConnectedWallet | null>(null);
+  const [walletError, setWalletError] = useState<string | null>(null);
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
-    defaultValues: { durationMonths: 12, monthlySalaryUsdc: 400 },
+    defaultValues: { durationMonths: 12, monthlySalaryUsdc: 400, currency: 'USDC' },
   });
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -91,7 +107,34 @@ export default function NewContractPage() {
       return;
     }
 
+    setWalletError(null);
     startTransition(async () => {
+      if (wallet) {
+        try {
+          const prep = await prepareContractAction({
+            ...values,
+            employerAddress: wallet.address,
+            termsCid: uploadedCID,
+            termsHash: uploadedHash,
+          });
+          if (!prep.success) {
+            setWalletError(prep.error);
+            return;
+          }
+          const signedXdr = await signSorobanXDR(wallet.provider, prep.unsignedXdr);
+          const submitted = await submitSignedContractAction(signedXdr);
+          if (!submitted.success) {
+            setWalletError(submitted.error);
+            return;
+          }
+          setCreatedContractId(prep.contractId);
+          return;
+        } catch (err) {
+          setWalletError(err instanceof Error ? err.message : 'Wallet signing failed');
+          return;
+        }
+      }
+
       const result = await createContractAction({
         ...values,
         termsCid: uploadedCID,
@@ -130,9 +173,16 @@ export default function NewContractPage() {
   return (
     <div className="max-w-2xl mx-auto py-10 px-4">
       <h1 className="text-2xl font-bold text-gray-900 mb-2">Register Labour Contract</h1>
-      <p className="text-sm text-gray-500 mb-8">
+      <p className="text-sm text-gray-500 mb-4">
         The contract will be committed to the blockchain. The terms cannot be changed after submission.
       </p>
+      <div className="mb-8 flex flex-col gap-2 rounded-lg border bg-slate-50 p-4">
+        <span className="text-xs font-medium text-slate-600">
+          Employer Signing Wallet (optional — sign directly with Varial or MetaMask)
+        </span>
+        <WalletConnectButton onConnect={setWallet} />
+        {walletError && <p className="text-xs text-red-600">{walletError}</p>}
+      </div>
 
       <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
 
@@ -180,11 +230,11 @@ export default function NewContractPage() {
           </div>
         </div>
 
-        {/* Salary + Duration */}
-        <div className="grid grid-cols-2 gap-4">
+        {/* Salary + Currency + Duration */}
+        <div className="grid grid-cols-3 gap-4">
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
-              Monthly Salary (USDC)
+              Monthly Salary
             </label>
             <input
               {...form.register('monthlySalaryUsdc')}
@@ -193,6 +243,17 @@ export default function NewContractPage() {
               className="w-full border rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none"
               onBlur={handleSalaryBlur}
             />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">Currency</label>
+            <select
+              {...form.register('currency')}
+              className="w-full border rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none"
+            >
+              {SUPPORTED_CURRENCIES.map((c: { code: SupportedCurrency; label: string }) => (
+                <option key={c.code} value={c.code}>{c.code}</option>
+              ))}
+            </select>
           </div>
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">Duration (months)</label>

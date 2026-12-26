@@ -6,7 +6,13 @@
  */
 
 import { cookies } from 'next/headers';
-import { createContract, uploadContractPDF, checkWageAnomaly } from '../../../../lib/api';
+import {
+  createContract,
+  prepareCreateContract,
+  submitSignedContractTx,
+  uploadContractPDF,
+  checkWageAnomaly,
+} from '../../../../lib/api';
 
 function getToken(): string {
   const store = cookies();
@@ -28,9 +34,11 @@ export async function uploadContractAction(
 }
 
 export async function createContractAction(payload: {
+  employerAddress?: string;
   workerIdHash: string;
   jobCategory: string;
   destinationCountry: string;
+  currency?: 'USDC' | 'EURC' | 'PYUSD' | 'USDT0';
   monthlySalaryUsdc: number;
   durationMonths: number;
   termsCid: string;
@@ -43,9 +51,8 @@ export async function createContractAction(payload: {
 } | { success: false; error: string }> {
   try {
     const token = getToken();
-
-    // Get employer address from session (stored after Freighter auth)
-    const employerAddress = cookies().get('workledger_stellar_address')?.value ?? '';
+    const employerAddress =
+      payload.employerAddress || cookies().get('workledger_stellar_address')?.value || '';
 
     const result = await createContract(
       { ...payload, employerAddress },
@@ -53,6 +60,36 @@ export async function createContractAction(payload: {
     );
 
     return { success: true, ...result };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function prepareContractAction(payload: {
+  employerAddress: string;
+  workerIdHash: string;
+  jobCategory: string;
+  destinationCountry: string;
+  currency?: 'USDC' | 'EURC' | 'PYUSD' | 'USDT0';
+  monthlySalaryUsdc: number;
+  durationMonths: number;
+  termsCid: string;
+  termsHash: string;
+}): Promise<{ success: true; contractId: string; unsignedXdr: string } | { success: false; error: string }> {
+  try {
+    const data = await prepareCreateContract(payload, getToken());
+    return { success: true, ...data };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function submitSignedContractAction(
+  signedXdr: string
+): Promise<{ success: true; stellarTxHash: string } | { success: false; error: string }> {
+  try {
+    const data = await submitSignedContractTx(signedXdr, getToken());
+    return { success: true, ...data };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
