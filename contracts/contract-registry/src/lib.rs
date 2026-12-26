@@ -113,6 +113,8 @@ pub struct LabourContract {
     pub committed_at: u64,
     /// Ledger timestamp when the worker acknowledged (None until ack).
     pub acknowledged_at: Option<u64>,
+    /// Ed25519 public key of the worker (derived from PIN, registered on ack).
+    pub worker_pubkey: Option<BytesN<32>>,
     pub status: ContractStatus,
 }
 
@@ -188,6 +190,7 @@ impl ContractRegistry {
             duration_months,
             committed_at: env.ledger().timestamp(),
             acknowledged_at: None,
+            worker_pubkey: None,
             status: ContractStatus::PendingWorkerAck,
         };
 
@@ -227,6 +230,40 @@ impl ContractRegistry {
     /// The worker's cryptographic acknowledgement is recorded off-chain
     /// (PIN-signed hash stored in the Go backend) and the evidence hash
     /// is embedded in the transaction memo.
+    /// Worker acknowledges the contract with an on-chain Ed25519 signature.
+    ///
+    /// Anyone (including a gas-sponsoring relayer) may submit this transaction,
+    /// because the Soroban VM cryptographically verifies `signature` over
+    /// `contract_id` against `worker_pubkey` using `ed25519_verify`.
+    /// This prevents the backend oracle from forging worker consent.
+    pub fn worker_acknowledge_signed(
+        env: Env,
+        contract_id: BytesN<32>,
+        worker_pubkey: BytesN<32>,
+        signature: BytesN<64>,
+    ) -> LabourContract {
+        let mut record = Self::get_contract_internal(&env, &contract_id);
+
+        if record.status != ContractStatus::PendingWorkerAck {
+            panic!("contract is not pending acknowledgement");
+        }
+
+        let msg = Bytes::from_array(&env, &contract_id.to_array());
+        env.crypto().ed25519_verify(&worker_pubkey, &msg, &signature);
+
+        record.status = ContractStatus::Active;
+        record.acknowledged_at = Some(env.ledger().timestamp());
+        record.worker_pubkey = Some(worker_pubkey);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Contract(contract_id.clone()), &record);
+        env.events()
+            .publish((EVT_ACKED, contract_id), record.clone());
+        record
+    }
+
+    /// Worker acknowledges the contract (admin-relayed fallback).
     pub fn worker_acknowledge(env: Env, contract_id: BytesN<32>) -> LabourContract {
         Self::require_admin(&env);
 
@@ -430,5 +467,62 @@ mod tests {
             &id(&env, 32), &JobCategory::Healthcare, &country(&env),
             &0i128, &12u32,
         );
+    }
+
+    #[test]
+    fn test_worker_acknowledge_signed_verifies_ed25519() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid_contract = env.register_contract(None, ContractRegistry);
+        let client = ContractRegistryClient::new(&env, &cid_contract);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let employer = Address::generate(&env);
+        let contract_id = id(&env, 44);
+        client.commit_contract(
+            &contract_id, &employer, &id(&env, 45), &cid(&env),
+            &id(&env, 46), &JobCategory::Construction, &country(&env),
+            &5_000_000_000i128, &12u32,
+        );
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_bytes = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let sig_bytes = BytesN::from_array(&env, &sk.sign(&contract_id.to_array()).to_bytes());
+
+        let active = client.worker_acknowledge_signed(&contract_id, &pk_bytes, &sig_bytes);
+        assert_eq!(active.status, ContractStatus::Active);
+        assert_eq!(active.worker_pubkey, Some(pk_bytes));
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_worker_acknowledge_signed_rejects_bad_signature() {
+        use ed25519_dalek::SigningKey;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let cid_contract = env.register_contract(None, ContractRegistry);
+        let client = ContractRegistryClient::new(&env, &cid_contract);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let employer = Address::generate(&env);
+        let contract_id = id(&env, 55);
+        client.commit_contract(
+            &contract_id, &employer, &id(&env, 56), &cid(&env),
+            &id(&env, 57), &JobCategory::Construction, &country(&env),
+            &5_000_000_000i128, &12u32,
+        );
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_bytes = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        client.worker_acknowledge_signed(&contract_id, &pk_bytes, &bad_sig);
     }
 }

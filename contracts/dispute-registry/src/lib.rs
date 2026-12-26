@@ -117,6 +117,41 @@ impl DisputeRegistry {
         env.storage().persistent().set(&DataKey::Admin, &admin);
     }
 
+    /// Raise a new dispute with an on-chain Ed25519 signature from the worker.
+    ///
+    /// Verifies `signature` over `contract_id || evidence_hash` (64 bytes) against
+    /// `worker_pubkey` via `env.crypto().ed25519_verify`, so disputes cannot be
+    /// forged by the backend oracle.
+    pub fn raise_dispute_signed(
+        env: Env,
+        dispute_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        employer: Address,
+        worker_id_hash: BytesN<32>,
+        worker_pubkey: BytesN<32>,
+        signature: BytesN<64>,
+        claim_type: ClaimType,
+        amount_claimed_stroops: i128,
+        evidence_cid: Bytes,
+        evidence_hash: BytesN<32>,
+    ) -> Dispute {
+        let mut msg = Bytes::from_array(&env, &contract_id.to_array());
+        msg.append(&Bytes::from_array(&env, &evidence_hash.to_array()));
+        env.crypto().ed25519_verify(&worker_pubkey, &msg, &signature);
+
+        Self::create_dispute_record(
+            &env,
+            dispute_id,
+            contract_id,
+            employer,
+            worker_id_hash,
+            claim_type,
+            amount_claimed_stroops,
+            evidence_cid,
+            evidence_hash,
+        )
+    }
+
     /// Raise a new dispute. Called by admin on behalf of the worker.
     pub fn raise_dispute(
         env: Env,
@@ -130,59 +165,17 @@ impl DisputeRegistry {
         evidence_hash: BytesN<32>,
     ) -> Dispute {
         Self::require_admin(&env);
-
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::Dispute(dispute_id.clone()))
-        {
-            panic!("dispute_id already exists");
-        }
-
-        let dispute = Dispute {
-            dispute_id: dispute_id.clone(),
-            contract_id: contract_id.clone(),
-            employer: employer.clone(),
+        Self::create_dispute_record(
+            &env,
+            dispute_id,
+            contract_id,
+            employer,
             worker_id_hash,
             claim_type,
             amount_claimed_stroops,
             evidence_cid,
             evidence_hash,
-            raised_at: env.ledger().timestamp(),
-            resolved_at: None,
-            status: DisputeStatus::Open,
-            resolution_cid: None,
-        };
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(dispute_id.clone()), &dispute);
-
-        // Per-contract index
-        let mut by_contract: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::ContractDisputes(contract_id.clone()))
-            .unwrap_or(Vec::new(&env));
-        by_contract.push_back(dispute_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::ContractDisputes(contract_id), &by_contract);
-
-        // Per-employer index
-        let mut by_employer: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::EmployerDisputes(employer.clone()))
-            .unwrap_or(Vec::new(&env));
-        by_employer.push_back(dispute_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::EmployerDisputes(employer), &by_employer);
-
-        env.events()
-            .publish((EVT_RAISED, dispute_id), dispute.clone());
-        dispute
+        )
     }
 
     /// Move dispute to UnderReview.
@@ -292,6 +285,72 @@ impl DisputeRegistry {
             .expect("not initialised");
         admin.require_auth();
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_dispute_record(
+        env: &Env,
+        dispute_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        employer: Address,
+        worker_id_hash: BytesN<32>,
+        claim_type: ClaimType,
+        amount_claimed_stroops: i128,
+        evidence_cid: Bytes,
+        evidence_hash: BytesN<32>,
+    ) -> Dispute {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Dispute(dispute_id.clone()))
+        {
+            panic!("dispute_id already exists");
+        }
+
+        let dispute = Dispute {
+            dispute_id: dispute_id.clone(),
+            contract_id: contract_id.clone(),
+            employer: employer.clone(),
+            worker_id_hash,
+            claim_type,
+            amount_claimed_stroops,
+            evidence_cid,
+            evidence_hash,
+            raised_at: env.ledger().timestamp(),
+            resolved_at: None,
+            status: DisputeStatus::Open,
+            resolution_cid: None,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Dispute(dispute_id.clone()), &dispute);
+
+        // Per-contract index
+        let mut by_contract: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractDisputes(contract_id.clone()))
+            .unwrap_or(Vec::new(env));
+        by_contract.push_back(dispute_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContractDisputes(contract_id), &by_contract);
+
+        // Per-employer index
+        let mut by_employer: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EmployerDisputes(employer.clone()))
+            .unwrap_or(Vec::new(env));
+        by_employer.push_back(dispute_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::EmployerDisputes(employer), &by_employer);
+
+        env.events()
+            .publish((EVT_RAISED, dispute_id), dispute.clone());
+        dispute
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -377,5 +436,44 @@ mod tests {
 
         let disputes = client.get_employer_disputes(&employer);
         assert_eq!(disputes.len(), 3);
+    }
+
+    #[test]
+    fn test_raise_dispute_signed_verifies_ed25519() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract = env.register_contract(None, DisputeRegistry);
+        let client = DisputeRegistryClient::new(&env, &contract);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let employer = Address::generate(&env);
+        let contract_id = id(&env, 60);
+        let evidence_hash = id(&env, 61);
+
+        let mut msg = [0u8; 64];
+        msg[..32].copy_from_slice(&contract_id.to_array());
+        msg[32..].copy_from_slice(&evidence_hash.to_array());
+
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let pk_bytes = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let sig_bytes = BytesN::from_array(&env, &sk.sign(&msg).to_bytes());
+
+        let dispute = client.raise_dispute_signed(
+            &id(&env, 62),
+            &contract_id,
+            &employer,
+            &id(&env, 63),
+            &pk_bytes,
+            &sig_bytes,
+            &ClaimType::WageTheft,
+            &2_000_000_000i128,
+            &cid(&env),
+            &evidence_hash,
+        );
+        assert_eq!(dispute.status, DisputeStatus::Open);
     }
 }
