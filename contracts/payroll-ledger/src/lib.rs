@@ -25,7 +25,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short,
+    contract, contractimpl, contracttype, symbol_short, token,
     Address, Bytes, BytesN, Env, Symbol, Vec,
 };
 
@@ -35,6 +35,8 @@ use soroban_sdk::{
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    UsdcToken,
+    EscrowBalance(BytesN<32>),
     Payment(BytesN<32>),
     ContractPayments(BytesN<32>),
     MissedPayment(BytesN<32>),
@@ -80,6 +82,8 @@ pub struct MissedPaymentRecord {
 
 const EVT_PAID: Symbol = symbol_short!("PAID");
 const EVT_MISSED: Symbol = symbol_short!("MISSED");
+const EVT_ESCROW_DEP: Symbol = symbol_short!("ESC_DEP");
+const EVT_ESCROW_REL: Symbol = symbol_short!("ESC_REL");
 
 // ── Contract ──────────────────────────────────────────────────────────────────
 
@@ -93,6 +97,135 @@ impl PayrollLedger {
             panic!("already initialised");
         }
         env.storage().persistent().set(&DataKey::Admin, &admin);
+    }
+
+    /// Configure the Stellar Asset Contract (SAC) address for USDC settlements.
+    pub fn set_usdc_token(env: Env, usdc_token: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::UsdcToken, &usdc_token);
+    }
+
+    /// Pay wages directly on-chain in USDC via the Stellar Asset Contract (SAC).
+    /// Transfers `amount_paid_stroops` from `employer` to `worker_payout` and
+    /// atomically records the payment (flagging underpayment if below contracted).
+    pub fn pay_wage(
+        env: Env,
+        payment_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        employer: Address,
+        worker_payout: Address,
+        period: u32,
+        amount_paid_stroops: i128,
+        amount_contracted_stroops: i128,
+    ) -> PaymentRecord {
+        employer.require_auth();
+
+        if env.storage().persistent().has(&DataKey::Payment(payment_id.clone())) {
+            panic!("payment_id already exists");
+        }
+        if amount_paid_stroops <= 0 {
+            panic!("payment amount must be positive");
+        }
+
+        let usdc = Self::require_usdc_token(&env);
+        let token_client = token::Client::new(&env, &usdc);
+        token_client.transfer(&employer, &worker_payout, &amount_paid_stroops);
+
+        Self::save_payment_record(
+            &env,
+            payment_id,
+            contract_id,
+            period,
+            amount_paid_stroops,
+            amount_contracted_stroops,
+            Bytes::from_slice(&env, b"soroban-sac-transfer"),
+        )
+    }
+
+    /// Employer deposits USDC into on-chain wage escrow for a contract.
+    pub fn escrow_deposit(
+        env: Env,
+        contract_id: BytesN<32>,
+        employer: Address,
+        amount_stroops: i128,
+    ) -> i128 {
+        employer.require_auth();
+        if amount_stroops <= 0 {
+            panic!("deposit amount must be positive");
+        }
+
+        let usdc = Self::require_usdc_token(&env);
+        let token_client = token::Client::new(&env, &usdc);
+        token_client.transfer(&employer, &env.current_contract_address(), &amount_stroops);
+
+        let current: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowBalance(contract_id.clone()))
+            .unwrap_or(0);
+        let updated = current + amount_stroops;
+        env.storage()
+            .persistent()
+            .set(&DataKey::EscrowBalance(contract_id.clone()), &updated);
+
+        env.events().publish((EVT_ESCROW_DEP, contract_id), updated);
+        updated
+    }
+
+    /// Release escrowed USDC wages to the worker's payout address and record payment.
+    pub fn release_escrow(
+        env: Env,
+        payment_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        worker_payout: Address,
+        period: u32,
+        amount_stroops: i128,
+        amount_contracted_stroops: i128,
+    ) -> PaymentRecord {
+        Self::require_admin(&env);
+
+        if env.storage().persistent().has(&DataKey::Payment(payment_id.clone())) {
+            panic!("payment_id already exists");
+        }
+        if amount_stroops <= 0 {
+            panic!("release amount must be positive");
+        }
+
+        let balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowBalance(contract_id.clone()))
+            .unwrap_or(0);
+        if balance < amount_stroops {
+            panic!("insufficient escrow balance");
+        }
+
+        let usdc = Self::require_usdc_token(&env);
+        let token_client = token::Client::new(&env, &usdc);
+        token_client.transfer(&env.current_contract_address(), &worker_payout, &amount_stroops);
+
+        let remaining = balance - amount_stroops;
+        env.storage()
+            .persistent()
+            .set(&DataKey::EscrowBalance(contract_id.clone()), &remaining);
+        env.events().publish((EVT_ESCROW_REL, contract_id.clone()), amount_stroops);
+
+        Self::save_payment_record(
+            &env,
+            payment_id,
+            contract_id,
+            period,
+            amount_stroops,
+            amount_contracted_stroops,
+            Bytes::from_slice(&env, b"soroban-escrow-release"),
+        )
+    }
+
+    pub fn get_escrow_balance(env: Env, contract_id: BytesN<32>) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EscrowBalance(contract_id))
+            .unwrap_or(0)
     }
 
     /// Record a wage payment. Only admin (backend) may call this.
@@ -249,6 +382,51 @@ impl PayrollLedger {
             .expect("not initialised");
         admin.require_auth();
     }
+
+    fn require_usdc_token(env: &Env) -> Address {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UsdcToken)
+            .expect("usdc_token not configured")
+    }
+
+    fn save_payment_record(
+        env: &Env,
+        payment_id: BytesN<32>,
+        contract_id: BytesN<32>,
+        period: u32,
+        amount_paid_stroops: i128,
+        amount_contracted_stroops: i128,
+        stellar_tx_hash: Bytes,
+    ) -> PaymentRecord {
+        let record = PaymentRecord {
+            payment_id: payment_id.clone(),
+            contract_id: contract_id.clone(),
+            period,
+            amount_paid_stroops,
+            amount_contracted_stroops,
+            stellar_tx_hash,
+            recorded_at: env.ledger().timestamp(),
+            is_underpayment: amount_paid_stroops < amount_contracted_stroops,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &record);
+
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractPayments(contract_id.clone()))
+            .unwrap_or(Vec::new(env));
+        list.push_back(payment_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContractPayments(contract_id), &list);
+
+        env.events().publish((EVT_PAID, payment_id), record.clone());
+        record
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -334,5 +512,80 @@ mod tests {
         client.mark_subsequently_paid(&id(&env, 20));
         let updated = client.get_missed_payment(&id(&env, 20));
         assert!(updated.subsequently_paid);
+    }
+
+    #[test]
+    fn test_pay_wage_sac_usdc_transfer() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let token_admin = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(token_admin);
+        let usdc_addr = sac.address();
+        let usdc_admin = token::StellarAssetClient::new(&env, &usdc_addr);
+        let usdc = token::Client::new(&env, &usdc_addr);
+
+        let employer = Address::generate(&env);
+        let worker = Address::generate(&env);
+        usdc_admin.mint(&employer, &10_000_000_000i128);
+
+        let cid = env.register_contract(None, PayrollLedger);
+        let client = PayrollLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+        client.set_usdc_token(&usdc_addr);
+
+        let record = client.pay_wage(
+            &id(&env, 30),
+            &id(&env, 31),
+            &employer,
+            &worker,
+            &202606u32,
+            &4_500_000_000i128,
+            &5_000_000_000i128,
+        );
+
+        assert!(record.is_underpayment);
+        assert_eq!(usdc.balance(&worker), 4_500_000_000i128);
+        assert_eq!(usdc.balance(&employer), 5_500_000_000i128);
+    }
+
+    #[test]
+    fn test_escrow_deposit_and_release() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let token_admin = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(token_admin);
+        let usdc_addr = sac.address();
+        let usdc_admin = token::StellarAssetClient::new(&env, &usdc_addr);
+        let usdc = token::Client::new(&env, &usdc_addr);
+
+        let employer = Address::generate(&env);
+        let worker = Address::generate(&env);
+        usdc_admin.mint(&employer, &10_000_000_000i128);
+
+        let cid = env.register_contract(None, PayrollLedger);
+        let client = PayrollLedgerClient::new(&env, &cid);
+        let admin = Address::generate(&env);
+        client.init(&admin);
+        client.set_usdc_token(&usdc_addr);
+
+        let contract_id = id(&env, 40);
+        let escrowed = client.escrow_deposit(&contract_id, &employer, &6_000_000_000i128);
+        assert_eq!(escrowed, 6_000_000_000i128);
+        assert_eq!(client.get_escrow_balance(&contract_id), 6_000_000_000i128);
+
+        let released = client.release_escrow(
+            &id(&env, 41),
+            &contract_id,
+            &worker,
+            &202607u32,
+            &5_000_000_000i128,
+            &5_000_000_000i128,
+        );
+        assert!(!released.is_underpayment);
+        assert_eq!(usdc.balance(&worker), 5_000_000_000i128);
+        assert_eq!(client.get_escrow_balance(&contract_id), 1_000_000_000i128);
     }
 }
