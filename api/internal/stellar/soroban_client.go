@@ -421,7 +421,7 @@ func (c *SorobanClient) GetContractOnChain(ctx context.Context, contractID strin
 		return nil, fmt.Errorf("unexpected contract data XDR format")
 	}
 
-	return decodeOnChainContract(contractID, *entryData.ContractData.Val.Map), nil
+	return decodeOnChainContract(contractID, **entryData.ContractData.Val.Map), nil
 }
 
 // ── Internal Soroban RPC transaction pipeline ────────────────────────────────
@@ -479,7 +479,11 @@ func (c *SorobanClient) submitTransaction(ctx context.Context, op txnbuild.Opera
 		}
 		env.V1.Tx.Fee += xdr.Uint32(resourceFee)
 	}
-	genericTx, err := txnbuild.TransactionFromXDR(env)
+	envBytes, err := env.MarshalBinary()
+	if err != nil {
+		return "", fmt.Errorf("marshaling transaction with SorobanData: %w", err)
+	}
+	genericTx, err := txnbuild.TransactionFromXDR(base64.StdEncoding.EncodeToString(envBytes))
 	if err != nil {
 		return "", fmt.Errorf("rebuilding transaction with SorobanData: %w", err)
 	}
